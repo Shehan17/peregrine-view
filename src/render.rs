@@ -115,7 +115,8 @@ fn render(job: &Job) -> Option<Frame> {
         let bytes = unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), byte_len) };
         let mut pixmap = PixmapMut::from_bytes(bytes, job.width, job.height)?;
         let transform = job.view.transform().pre_concat(job.base);
-        resvg::render(&job.tree, transform, &mut pixmap);
+        let window = (job.width as f32, job.height as f32);
+        draw_visible(job.tree.root(), transform, window, &mut pixmap);
     }
     // And back. The background is opaque, so premultiplied RGBA is already plain RGB.
     for pixel in &mut pixels {
@@ -132,6 +133,32 @@ fn render(job: &Job) -> Option<Frame> {
         pixels,
         took: start.elapsed(),
     })
+}
+
+/// Draws the children of `group` like `resvg::render`, but skips the ones
+/// that lie fully outside the `window` (width, height). resvg draws a blurred
+/// or see-through group into a layer as big as the whole group, even where
+/// it is off screen, so drawings left outside the page can take seconds.
+fn draw_visible(group: &usvg::Group, root: Transform, window: (f32, f32), pixmap: &mut PixmapMut) {
+    for node in group.children() {
+        // The bounds include strokes and filter regions. A node with none draws nothing.
+        let Some(bbox) = node.abs_layer_bounding_box() else { continue };
+        let Some(r) = bbox.transform(root) else { continue };
+        if r.right() <= 0.0 || r.bottom() <= 0.0 || r.left() >= window.0 || r.top() >= window.1 {
+            continue;
+        }
+        // A plain group only passes its transform on, so its children can be checked one by one.
+        if let usvg::Node::Group(g) = node
+            && !g.should_isolate()
+        {
+            draw_visible(g, root, window, pixmap);
+            continue;
+        }
+        // render_node starts from the node's parent transform and moves the node
+        // to its bounds' corner; the pre_translate undoes that move.
+        let parent = root.pre_concat(group.abs_transform());
+        resvg::render_node(node, parent.pre_translate(bbox.x(), bbox.y()), pixmap);
+    }
 }
 
 /// An empty vector with room for `len` items, or None when there isn't memory
@@ -308,6 +335,29 @@ mod tests {
             c, r, w, c,
             c, c, c, c,
         ]);
+    }
+
+    #[test]
+    fn skipping_off_screen_parts_draws_the_same() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30">
+            <filter id="b"><feGaussianBlur stdDeviation="1.5"/></filter>
+            <g transform="translate(5 3) scale(1.5)">
+                <g opacity="0.6" filter="url(#b)"><rect x="-10" y="2" width="20" height="60" fill="blue"/></g>
+                <g transform="rotate(20 10 10)"><circle cx="12" cy="8" r="6" fill="red" stroke="green" stroke-width="2"/></g>
+                <g opacity="0.5" filter="url(#b)"><rect x="200" y="5" width="30" height="30"/></g>
+            </g>
+            <path d="M-50 -50 L-40 -50 L-40 -40 Z"/>
+        </svg>"#;
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let transform = Transform::from_row(1.7, 0.0, 0.0, 1.7, -6.3, 2.2);
+        let mut expected = resvg::tiny_skia::Pixmap::new(48, 36).unwrap();
+        resvg::render(&tree, transform, &mut expected.as_mut());
+        let mut actual = resvg::tiny_skia::Pixmap::new(48, 36).unwrap();
+        draw_visible(tree.root(), transform, (48.0, 36.0), &mut actual.as_mut());
+        // Moving to the bounds' corner and back can round a pixel's edge by one step.
+        let worst = expected.data().iter().zip(actual.data()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(2), "pixels differ by up to {worst:?}");
+        assert!(expected.data().iter().any(|&b| b != 0));
     }
 
     #[test]
