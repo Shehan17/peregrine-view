@@ -17,6 +17,10 @@ use crate::AppEvent;
 /// takes several times its size in memory, and running out stops the app.
 /// It also stops zip bombs.
 const MAX_SVG_BYTES: u64 = 512 * 1024 * 1024;
+/// Turns off every filter (blur, shadow and the like) while parsing. A
+/// small blur over a large area can take seconds to draw, so effects stay
+/// off until the user turns them on. `!important` wins over the SVG's own styles.
+const NO_EFFECTS_CSS: &str = "* { filter: none !important; }";
 
 /// Where an SVG comes from.
 pub enum Source {
@@ -39,6 +43,12 @@ pub struct Document {
     /// Maps tree coordinates to picture coordinates, for SVGs whose size had
     /// to be worked out from the viewBox or the content.
     pub base: Transform,
+    /// True when the SVG uses filters, which shows the Effects button.
+    pub has_effects: bool,
+    /// True when the filters were drawn; false when they were turned off.
+    pub effects: bool,
+    /// The SVG code, for pasted SVG code, so it can be parsed again.
+    pub pasted: Option<String>,
 }
 
 #[derive(Debug)]
@@ -68,13 +78,13 @@ impl fmt::Display for LoadError {
     }
 }
 
-/// Starts a thread that loads `source` and sends the result, tagged with
-/// `id`, to the event loop.
-pub fn spawn_load(id: u64, source: Source, proxy: EventLoopProxy<AppEvent>) {
+/// Starts a thread that loads `source`, with or without its `effects`, and
+/// sends the result, tagged with `id`, to the event loop.
+pub fn spawn_load(id: u64, source: Source, effects: bool, proxy: EventLoopProxy<AppEvent>) {
     let spawned = std::thread::Builder::new()
         .name("loader".into())
         .spawn(move || {
-            let (path, result) = resolve_and_load(source, |path| {
+            let (path, result) = resolve_and_load(source, effects, |path| {
                 // Say which file Next or Previous picked before the slow parse.
                 let _ = proxy.send_event(AppEvent::Resolved { id, path: path.to_path_buf() });
             });
@@ -93,6 +103,7 @@ pub fn spawn_load(id: u64, source: Source, proxy: EventLoopProxy<AppEvent>) {
 /// Finds the file to open, then loads it. Returns the file it tried.
 fn resolve_and_load(
     source: Source,
+    effects: bool,
     resolved: impl FnOnce(&Path),
 ) -> (Option<PathBuf>, Result<Document, LoadError>) {
     let source = match source {
@@ -109,7 +120,7 @@ fn resolve_and_load(
         Source::File(path) => Some(path.clone()),
         _ => None,
     };
-    (path, load(&source))
+    (path, load(&source, effects))
 }
 
 fn neighbor_of(from: &Path, forward: bool) -> Result<PathBuf, LoadError> {
@@ -124,7 +135,7 @@ fn neighbor_of(from: &Path, forward: bool) -> Result<PathBuf, LoadError> {
     }
 }
 
-pub fn load(source: &Source) -> Result<Document, LoadError> {
+pub fn load(source: &Source, effects: bool) -> Result<Document, LoadError> {
     let start = Instant::now();
     let doc = match source {
         Source::File(path) => {
@@ -135,11 +146,15 @@ pub fn load(source: &Source) -> Result<Document, LoadError> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let mut doc = parse(&decode_text(bytes), path.parent(), name, Some(path.clone()))?;
+            let mut doc = parse(&decode_text(bytes), path.parent(), name, Some(path.clone()), effects)?;
             doc.file_size = Some(file_size);
             doc
         }
-        Source::Text(text) => parse(text, None, "Pasted SVG".into(), None)?,
+        Source::Text(text) => {
+            let mut doc = parse(text, None, "Pasted SVG".into(), None, effects)?;
+            doc.pasted = Some(text.clone());
+            doc
+        }
         // Resolved to a file before loading.
         Source::Neighbor { .. } => return Err(LoadError::NoOtherFiles),
     };
@@ -152,16 +167,20 @@ fn parse(
     resources_dir: Option<&Path>,
     name: String,
     path: Option<PathBuf>,
+    effects: bool,
 ) -> Result<Document, LoadError> {
     let root = root_svg_tag(text).ok_or(LoadError::NotSvg)?;
 
+    let has_effects = uses_filters(text);
     let mut options = usvg::Options {
         resources_dir: resources_dir.map(Path::to_path_buf),
+        style_sheet: (has_effects && !effects).then(|| NO_EFFECTS_CSS.to_string()),
         ..usvg::Options::default()
     };
     // System fonts are slow to load, so only load them when the SVG has text.
     if text.contains("<text") || text.contains(":text") {
         options.fontdb = system_fonts();
+        options.font_resolver = font_resolver();
     }
 
     let tree = usvg::Tree::from_str(text, &options).map_err(|e| match e {
@@ -174,7 +193,24 @@ fn parse(
     })?;
 
     let (size, base) = picture_size(&tree, &root)?;
-    Ok(Document { tree: Arc::new(tree), path, name, file_size: None, size, base })
+    Ok(Document { tree: Arc::new(tree), path, name, file_size: None, size, base, has_effects, effects, pasted: None })
+}
+
+/// Whether `text` puts a filter on anything: a `filter` attribute or style
+/// property whose value isn't `none`. A filter that is only defined and
+/// never used doesn't count.
+fn uses_filters(text: &str) -> bool {
+    text.match_indices("filter").any(|(i, word)| {
+        // Not part of a longer name, like `filterUnits` or `backdrop-filter`.
+        let before = text[..i].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+            return false;
+        }
+        let rest = text[i + word.len()..].trim_start();
+        let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else { return false };
+        let value = value.trim_start().trim_start_matches(['"', '\'']).trim_start();
+        !value.is_empty() && !value.starts_with("none")
+    })
 }
 
 /// The system fonts, loaded the first time an SVG with text opens and then
@@ -190,6 +226,40 @@ fn system_fonts() -> Arc<usvg::fontdb::Database> {
             Arc::new(fontdb)
         })
         .clone()
+}
+
+/// Picks fonts the way usvg does, then maps each picked font file once.
+/// Otherwise fontdb opens and maps the file again for every piece of text
+/// and every glyph, which made SVGs with many labels several times slower to open.
+fn font_resolver() -> usvg::FontResolver<'static> {
+    let select_font = usvg::FontResolver::default_font_selector();
+    let select_fallback = usvg::FontResolver::default_fallback_selector();
+    usvg::FontResolver {
+        select_font: Box::new(move |font, fontdb| {
+            let id = select_font(font, fontdb)?;
+            map_once(fontdb, id);
+            Some(id)
+        }),
+        select_fallback: Box::new(move |c, used, fontdb| {
+            let id = select_fallback(c, used, fontdb)?;
+            map_once(fontdb, id);
+            Some(id)
+        }),
+    }
+}
+
+/// Keeps the file of font `id` mapped in `fontdb`. usvg hands the resolver
+/// its own copy of the database for one parse, so the mapping ends with it.
+fn map_once(fontdb: &mut Arc<usvg::fontdb::Database>, id: usvg::fontdb::ID) {
+    // Only fonts still read from their file need it, and checking first
+    // avoids copying the database for nothing.
+    let from_file = fontdb.face(id).is_some_and(|face| matches!(face.source, usvg::fontdb::Source::File(_)));
+    if from_file {
+        // SAFETY: fontdb maps the same file on every use anyway; this keeps
+        // one mapping for the parse instead of making a new one each time.
+        // A font file rewritten during the parse could still change under it.
+        unsafe { Arc::make_mut(fontdb).make_shared_face_data(id) };
+    }
 }
 
 /// Applies the size rules (viewBox, content bounds, real units) on top of the size usvg worked out.
@@ -433,7 +503,7 @@ mod tests {
     }
 
     fn load_text(text: &str) -> Result<Document, LoadError> {
-        parse(text, None, "test".into(), None)
+        parse(text, None, "test".into(), None, true)
     }
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
@@ -618,13 +688,40 @@ mod tests {
     }
 
     #[test]
+    fn finds_filters_in_use() {
+        assert!(uses_filters(r#"<g filter="url(#a)">"#));
+        assert!(uses_filters(r#"<g filter = 'url(#a)'>"#));
+        assert!(uses_filters(r#"<g style="opacity:0.5;filter:url(#a)">"#));
+        assert!(uses_filters("<style>.s { filter: blur(2px) }</style>"));
+        assert!(!uses_filters(r#"<filter id="a" filterUnits="userSpaceOnUse"><feGaussianBlur/></filter>"#));
+        assert!(!uses_filters(r#"<g style="filter:none" filter="none">"#));
+        assert!(!uses_filters(r#"<g style="backdrop-filter:blur(2px)">"#));
+    }
+
+    #[test]
+    fn effects_can_be_turned_off() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+            <style>rect { filter: url(#b) !important }</style>
+            <filter id="b"><feGaussianBlur stdDeviation="2"/></filter>
+            <rect width="10" height="10" filter="url(#b)" style="filter:url(#b)"/>
+        </svg>"#;
+        let on = parse(svg, None, "test".into(), None, true).unwrap();
+        assert!(on.has_effects && on.effects);
+        assert!(!on.tree.filters().is_empty());
+        let off = parse(svg, None, "test".into(), None, false).unwrap();
+        assert!(off.has_effects && !off.effects);
+        assert!(off.tree.filters().is_empty());
+        assert!(!load_text(SQUARE).unwrap().has_effects);
+    }
+
+    #[test]
     fn loads_svgz_and_utf16_files() {
         let dir = std::env::temp_dir().join(format!("peregrineview-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let svgz = dir.join("plain-name.svg");
         std::fs::write(&svgz, gzip(SQUARE.as_bytes())).unwrap();
-        assert_eq!(load(&Source::File(svgz)).unwrap().size, (40.0, 30.0));
+        assert_eq!(load(&Source::File(svgz), true).unwrap().size, (40.0, 30.0));
 
         let utf16 = dir.join("utf16.svg");
         let bytes: Vec<u8> = [0xFF, 0xFE]
@@ -632,10 +729,10 @@ mod tests {
             .chain(SQUARE.encode_utf16().flat_map(u16::to_le_bytes))
             .collect();
         std::fs::write(&utf16, bytes).unwrap();
-        assert_eq!(load(&Source::File(utf16)).unwrap().size, (40.0, 30.0));
+        assert_eq!(load(&Source::File(utf16), true).unwrap().size, (40.0, 30.0));
 
         let missing = dir.join("missing.svg");
-        assert!(matches!(load(&Source::File(missing)), Err(LoadError::NotFound)));
+        assert!(matches!(load(&Source::File(missing), true), Err(LoadError::NotFound)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

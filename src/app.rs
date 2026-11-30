@@ -38,6 +38,9 @@ const FIT_MARGIN: f64 = 16.0;
 const RELOAD_DELAY: Duration = Duration::from_millis(200);
 /// How long input must stop before the sharp render starts.
 const SETTLE_DELAY: Duration = Duration::from_millis(100);
+/// The longest side of the overview, in pixels. Bigger only costs memory,
+/// since the overview only fills the edges for a moment.
+const OVERVIEW_SIDE: f32 = 1024.0;
 /// Zoom per mouse wheel notch.
 const WHEEL_ZOOM: f32 = 1.2;
 /// Zoom per `+` or `-` key press.
@@ -116,10 +119,17 @@ pub struct App {
     #[cfg(windows)]
     shell: Option<crate::platform::windows::Shell>,
     doc: Option<Document>,
+    /// Whether the open picture's filters (blur, shadow and the like) are
+    /// drawn. Off for every newly opened file until the user turns them on,
+    /// since they can take seconds to draw.
+    effects: bool,
     /// Counts opened documents, so renders of an older one can be dropped.
     doc_id: u64,
     /// The last sharp render. While the view moves it is shown scaled and shifted.
     frame: Option<Frame>,
+    /// A small copy of the last render of the whole picture at the fit view.
+    /// It fills the edges that `frame` doesn't reach, as when zooming out.
+    overview: Option<Frame>,
     /// Counts submitted render jobs.
     generation: u64,
     /// The newest job sent to the render thread, until its result arrives.
@@ -191,8 +201,10 @@ impl App {
             #[cfg(windows)]
             shell: None,
             doc: None,
+            effects: false,
             doc_id: 0,
             frame: None,
+            overview: None,
             generation: 0,
             in_flight: None,
             settle_at: None,
@@ -215,10 +227,10 @@ impl App {
     }
 
     fn open(&mut self, source: Source) {
-        self.start_load(source, false);
+        self.start_load(source, false, false);
     }
 
-    fn start_load(&mut self, source: Source, reload: bool) {
+    fn start_load(&mut self, source: Source, reload: bool, effects: bool) {
         // Absolute paths keep the folder for Next, Previous and the watcher.
         let source = match source {
             Source::File(path) => Source::File(std::path::absolute(&path).unwrap_or(path)),
@@ -230,15 +242,30 @@ impl App {
         self.nav_resolving = false;
         self.nav_queued = 0;
         self.loading = true;
-        loader::spawn_load(self.load_id, source, self.proxy.clone());
+        loader::spawn_load(self.load_id, source, effects, self.proxy.clone());
     }
 
     /// Loads the open file again, keeping the zoom and position.
     fn reload(&mut self) {
         self.reload_at = None;
         if let Some(path) = self.doc.as_ref().and_then(|doc| doc.path.clone()) {
-            self.start_load(Source::File(path), true);
+            self.start_load(Source::File(path), true, self.effects);
         }
+    }
+
+    /// Parses the open picture again with its effects turned on or off,
+    /// keeping the zoom and position.
+    fn toggle_effects(&mut self) {
+        let Some(doc) = self.doc.as_ref().filter(|doc| doc.has_effects) else { return };
+        let source = match (&doc.path, &doc.pasted) {
+            (Some(path), _) => Source::File(path.clone()),
+            (None, Some(text)) => Source::Text(text.clone()),
+            (None, None) => return,
+        };
+        self.effects = !self.effects;
+        self.reload_at = None;
+        self.start_load(source, true, self.effects);
+        self.request_redraw();
     }
 
     /// Opens the next or previous SVG in the folder.
@@ -325,6 +352,7 @@ impl App {
             Ok(doc) => doc,
             // The previous picture stays on screen, unless it was deleted.
             Err(e) => {
+                self.effects = self.doc.as_ref().is_some_and(|doc| doc.effects);
                 if after_delete {
                     self.close_doc();
                 }
@@ -342,6 +370,7 @@ impl App {
         self.banner = None;
 
         let old_id = self.doc_id;
+        self.effects = doc.effects;
         self.doc = Some(doc);
         self.doc_id += 1;
         self.watch_doc();
@@ -363,6 +392,7 @@ impl App {
         } else {
             self.reload_of = None;
             self.frame = None;
+            self.overview = None;
             self.refit();
         }
     }
@@ -383,6 +413,7 @@ impl App {
         // Renders of the closed picture still on the way are dropped.
         self.doc_id += 1;
         self.frame = None;
+        self.overview = None;
         self.reload_of = None;
         self.reload_at = None;
         self.watch_doc();
@@ -503,6 +534,7 @@ impl App {
             zoom_percent: self.view.scale / self.actual_size_scale() * 100.0,
             background: self.background,
             canvas: self.canvas,
+            effects: self.doc.as_ref().filter(|doc| doc.has_effects).map(|_| self.effects),
             nav_enabled: self.nav_path.is_some() && self.nav_others,
             delete_enabled: self.deletable_path().is_some(),
             edit: self.edit_scene(),
@@ -527,6 +559,7 @@ impl App {
             Button::Fit => self.refit(),
             Button::Background => self.cycle_background(),
             Button::Canvas => self.cycle_canvas(),
+            Button::Effects => self.toggle_effects(),
             Button::Delete => self.ask_delete(),
         }
     }
@@ -1176,6 +1209,7 @@ impl App {
                 "b" | "B" if m.shift_key() => self.cycle_canvas(),
                 "b" | "B" => self.cycle_background(),
                 "r" | "R" => self.reload(),
+                "x" | "X" if !event.repeat => self.toggle_effects(),
                 "e" | "E" if !event.repeat && m.shift_key() => self.toggle_menu(),
                 "e" | "E" if !event.repeat => self.edit(),
                 _ => {}
@@ -1246,6 +1280,9 @@ impl App {
         // to preview from, as when the user moves before the first picture.
         let nothing_better = self.frame.as_ref().is_none_or(|f| f.doc != self.doc_id);
         if frame.doc == self.doc_id && (current || nothing_better) {
+            if current && Some(frame.view) == self.fit_view() {
+                self.overview = Some(overview_of(&frame));
+            }
             self.frame = Some(frame);
             self.request_redraw();
         } else {
@@ -1293,7 +1330,18 @@ impl App {
             }
             Some(f) if f.doc == self.doc_id || Some(f.doc) == self.reload_of => {
                 let from = (f.width, f.height);
-                render::blit_preview(&f.pixels, from, f.view, &mut buffer, size, self.view, canvas);
+                let mut background = Some(canvas);
+                // Where the frame doesn't reach, a rough picture beats the plain canvas.
+                let overview = self.overview.as_ref().filter(|o| {
+                    (o.doc == self.doc_id || Some(o.doc) == self.reload_of) && o.backdrop == target.backdrop
+                });
+                if let Some(o) = overview
+                    && !render::covers(from, f.view, size, self.view)
+                {
+                    render::blit_preview(&o.pixels, (o.width, o.height), o.view, &mut buffer, size, self.view, background);
+                    background = None;
+                }
+                render::blit_preview(&f.pixels, from, f.view, &mut buffer, size, self.view, background);
                 false
             }
             _ => {
@@ -1321,6 +1369,18 @@ impl App {
             eprintln!("first picture {:?} after start", self.started.elapsed());
         }
     }
+}
+
+/// A copy of `frame` shrunk so its longest side is at most `OVERVIEW_SIDE`.
+fn overview_of(frame: &Frame) -> Frame {
+    let longest = frame.width.max(frame.height).max(1) as f32;
+    let k = (OVERVIEW_SIDE / longest).min(1.0);
+    let width = ((frame.width as f32 * k).ceil() as u32).max(1);
+    let height = ((frame.height as f32 * k).ceil() as u32).max(1);
+    let view = View { scale: frame.view.scale * k, tx: frame.view.tx * k, ty: frame.view.ty * k };
+    let mut pixels = vec![frame.backdrop.canvas; width as usize * height as usize];
+    render::blit_preview(&frame.pixels, (frame.width, frame.height), frame.view, &mut pixels, (width, height), view, None);
+    Frame { view, width, height, pixels, ..*frame }
 }
 
 /// What a row of the app menu does.

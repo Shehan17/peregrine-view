@@ -199,6 +199,9 @@ pub enum Button {
     Background,
     /// Changes the color around the picture.
     Canvas,
+    /// Turns the picture's filters (blur, shadow and the like) on or off.
+    /// Only shown for pictures that have them.
+    Effects,
     /// Moves the open file to the Recycle Bin or Trash.
     Delete,
     /// The round Previous button at the window's left middle.
@@ -254,6 +257,7 @@ const TOOLBAR_ITEMS: &[Item] = &[
     Item::Separator,
     Item::Button(Button::Background),
     Item::Button(Button::Canvas),
+    Item::Button(Button::Effects),
     Item::Separator,
     Item::Button(Button::Delete),
 ];
@@ -265,15 +269,18 @@ pub struct ToolbarLayout {
     pub separators: Vec<Rect>,
 }
 
-/// The toolbar, centered at the bottom of a `window`-sized area.
-pub fn toolbar_layout(window: (u32, u32), scale: f32) -> ToolbarLayout {
+/// The toolbar, centered at the bottom of a `window`-sized area. It has the
+/// Effects button only when `effects` is true.
+pub fn toolbar_layout(window: (u32, u32), scale: f32, effects: bool) -> ToolbarLayout {
+    let items: Vec<&Item> =
+        TOOLBAR_ITEMS.iter().filter(|item| effects || !matches!(item, Item::Button(Button::Effects))).collect();
     let width_of = |item: &Item| match item {
         Item::Button(Button::Zoom) => ZOOM_BUTTON,
         Item::Button(_) => BUTTON,
         Item::Separator => SEPARATOR,
     };
-    let inner: f32 = TOOLBAR_ITEMS.iter().map(width_of).sum::<f32>()
-        + BUTTON_GAP * (TOOLBAR_ITEMS.len() - 1) as f32;
+    let inner: f32 = items.iter().map(|item| width_of(item)).sum::<f32>()
+        + BUTTON_GAP * (items.len() - 1) as f32;
     let (panel_w, panel_h) = (inner + 2.0 * TOOLBAR_PAD, BUTTON + 2.0 * TOOLBAR_PAD);
     let (window_w, window_h) = (window.0 as f32 / scale, window.1 as f32 / scale);
     let panel_x = ((window_w - panel_w) / 2.0).round();
@@ -286,7 +293,7 @@ pub fn toolbar_layout(window: (u32, u32), scale: f32) -> ToolbarLayout {
     };
     let mut x = panel_x + TOOLBAR_PAD;
     let y = panel_y + TOOLBAR_PAD;
-    for item in TOOLBAR_ITEMS {
+    for item in items {
         let w = width_of(item);
         match item {
             Item::Button(button) => layout.buttons.push((*button, Rect::scaled(x, y, w, BUTTON, scale))),
@@ -347,6 +354,8 @@ pub struct Scene {
     pub zoom_percent: f32,
     pub background: Background,
     pub canvas: Canvas,
+    /// Whether the picture's effects are on, when it has any. None hides the Effects button.
+    pub effects: Option<bool>,
     pub nav_enabled: bool,
     /// True when the picture is a file, which Delete can move to the trash.
     pub delete_enabled: bool,
@@ -511,7 +520,7 @@ pub fn hit(scene: &Scene, point: (f32, f32)) -> Option<Hit> {
         }
     }
     if scene.info.is_some() {
-        let layout = toolbar_layout(scene.window, scale);
+        let layout = toolbar_layout(scene.window, scale, scene.effects.is_some());
         if !layout.panel.contains(point) {
             return None;
         }
@@ -596,6 +605,7 @@ struct ToolbarKey {
     zoom: String,
     background: Background,
     canvas: Canvas,
+    effects: Option<bool>,
     nav_enabled: bool,
     delete_enabled: bool,
     hovered: Option<Button>,
@@ -674,13 +684,14 @@ impl Ui {
                 composite(dst, scene.window, pixmap, x, y);
             }
 
-            let layout = toolbar_layout(scene.window, scale);
+            let layout = toolbar_layout(scene.window, scale, scene.effects.is_some());
             let key = ToolbarKey {
                 scale,
                 theme: scene.theme,
                 zoom: format_zoom(scene.zoom_percent),
                 background: scene.background,
                 canvas: scene.canvas,
+                effects: scene.effects,
                 nav_enabled: scene.nav_enabled,
                 delete_enabled: scene.delete_enabled,
                 hovered: scene.hovered,
@@ -1082,6 +1093,16 @@ fn picture_icon() -> Option<Path> {
     })
 }
 
+/// A four-pointed sparkle, for the Effects button.
+fn sparkle(pb: &mut PathBuilder) {
+    pb.move_to(12.0, 3.5);
+    pb.quad_to(13.0, 11.0, 20.5, 12.0);
+    pb.quad_to(13.0, 13.0, 12.0, 20.5);
+    pb.quad_to(11.0, 13.0, 3.5, 12.0);
+    pb.quad_to(11.0, 11.0, 12.0, 3.5);
+    pb.close();
+}
+
 fn magnifier(pb: &mut PathBuilder) {
     pb.push_circle(10.5, 10.5, 6.5);
     polyline(pb, &[(15.3, 15.3), (20.0, 20.0)]);
@@ -1119,6 +1140,7 @@ fn button_icon(button: Button) -> Option<Path> {
             polyline(pb, &[(9.0, 9.0), (15.0, 9.0), (15.0, 15.0), (9.0, 15.0)]);
             pb.close();
         }),
+        Button::Effects => icon(sparkle),
         // A trash can: lid, handle, body and two ribs.
         Button::Delete => icon(|pb| {
             polyline(pb, &[(4.0, 6.5), (20.0, 6.5)]);
@@ -1199,6 +1221,18 @@ fn draw_icon(pixmap: &mut Pixmap, button: Button, scene: &Scene, rect: Rect, col
         };
         if let Some(ring) = ring {
             pixmap.fill_path(&ring, &paint(color), FillRule::EvenOdd, transform, None);
+        }
+    }
+
+    // The Effects button's sparkle is filled while effects are on, and crossed out while off.
+    if button == Button::Effects {
+        let transform = icon_transform(icon_rect, icon_rect.w as f32);
+        if scene.effects == Some(true) {
+            if let Some(path) = icon(sparkle) {
+                pixmap.fill_path(&path, &paint(color), FillRule::Winding, transform, None);
+            }
+        } else {
+            stroke_icon(pixmap, &icon(|pb| polyline(pb, &[(5.0, 5.0), (19.0, 19.0)])), icon_rect, color, 1.8);
         }
     }
 }
@@ -1338,6 +1372,7 @@ mod tests {
             canvas: Canvas::Theme,
             nav_enabled: false,
             delete_enabled: false,
+            effects: None,
             edit: None,
             menu: None,
             hovered: None,
@@ -1358,7 +1393,7 @@ mod tests {
     fn toolbar_is_centered_at_the_bottom() {
         for scale in [1.0, 1.25, 2.0] {
             let window = (1000, 700);
-            let layout = toolbar_layout(window, scale);
+            let layout = toolbar_layout(window, scale, false);
             let left = layout.panel.x;
             let right = window.0 as i32 - (layout.panel.x + layout.panel.w);
             assert!((left - right).abs() <= 2, "{left} vs {right} at {scale}");
@@ -1371,10 +1406,14 @@ mod tests {
 
     #[test]
     fn toolbar_buttons_are_in_order_and_inside_the_panel() {
-        let layout = toolbar_layout((1000, 700), 1.5);
+        let layout = toolbar_layout((1000, 700), 1.5, false);
         let order: Vec<Button> = layout.buttons.iter().map(|(b, _)| *b).collect();
         use Button::*;
         assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Delete]);
+        let with_effects = toolbar_layout((1000, 700), 1.5, true);
+        let order: Vec<Button> = with_effects.buttons.iter().map(|(b, _)| *b).collect();
+        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Delete]);
+        assert!(with_effects.panel.w > layout.panel.w);
         for pair in layout.buttons.windows(2) {
             assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x);
         }
@@ -1385,8 +1424,9 @@ mod tests {
 
     #[test]
     fn hit_testing() {
-        let s = scene(Some(info()), 1.0);
-        let layout = toolbar_layout(s.window, 1.0);
+        let s = Scene { effects: Some(false), ..scene(Some(info()), 1.0) };
+        let layout = toolbar_layout(s.window, 1.0, true);
+        assert!(layout.buttons.iter().any(|&(b, _)| b == Button::Effects));
         for &(button, rect) in &layout.buttons {
             let expected = if matches!(button, Button::Previous | Button::Next | Button::Delete) {
                 Hit::Inert
@@ -1506,7 +1546,7 @@ mod tests {
         let arrow = edit_layout(s.window, 1.0, &edit()).arrow;
         assert_eq!(hit(&s, center(arrow)), Some(Hit::Button(Button::EditMenu)));
         assert_eq!(hit(&s, (5.0, 5.0)), Some(Hit::Dismiss));
-        let toolbar = toolbar_layout(s.window, 1.0);
+        let toolbar = toolbar_layout(s.window, 1.0, false);
         assert_eq!(hit(&s, center(toolbar.buttons[0].1)), Some(Hit::Dismiss));
     }
 

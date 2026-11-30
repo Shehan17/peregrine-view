@@ -1,7 +1,7 @@
 //! The render worker thread, plus the cheap preview blit used while the view moves.
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use resvg::tiny_skia::{PixmapMut, Transform};
@@ -10,6 +10,11 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::AppEvent;
 use crate::view::View;
+
+/// The fewest rows a strip gets, so small renders don't pay for threads.
+const MIN_STRIP_ROWS: usize = 32;
+/// The most threads one render uses.
+const MAX_THREADS: usize = 8;
 
 /// What fills the area behind the picture. Colors are 0x00RRGGBB.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,30 +103,22 @@ fn render(job: &Job) -> Option<Frame> {
     // One buffer does it all, so a 4K render needs 33 MB and not three times that:
     // the backdrop is painted into it, resvg draws over it, and it becomes the frame.
     let len = job.width as usize * job.height as usize;
-    let byte_len = len.checked_mul(4)?;
+    // resvg draws on these pixels as bytes, so their byte count must fit too.
+    len.checked_mul(4)?;
     let mut pixels = try_vec(len)?;
     pixels.resize(len, 0);
     let (w, h) = job.picture_size;
     let picture = (job.view.tx, job.view.ty, w * job.view.scale, h * job.view.scale);
     paint_backdrop(&mut pixels, (job.width, job.height), picture, job.backdrop);
-    // From 0x00RRGGBB to the RGBA bytes resvg draws on.
-    for pixel in &mut pixels {
-        let [_, r, g, b] = pixel.to_be_bytes();
-        *pixel = u32::from_ne_bytes([r, g, b, 255]);
-    }
-    {
-        // SAFETY: the bytes are the `len` u32s of `pixels`, which outlive this
-        // borrow. u8 needs no alignment and any byte value is a valid u8.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), byte_len) };
-        let mut pixmap = PixmapMut::from_bytes(bytes, job.width, job.height)?;
-        let transform = job.view.transform().pre_concat(job.base);
-        let window = (job.width as f32, job.height as f32);
-        draw_visible(job.tree.root(), transform, window, &mut pixmap);
-    }
-    // And back. The background is opaque, so premultiplied RGBA is already plain RGB.
-    for pixel in &mut pixels {
-        let [r, g, b, _] = pixel.to_ne_bytes();
-        *pixel = u32::from_be_bytes([0, r, g, b]);
+    let transform = job.view.transform().pre_concat(job.base);
+    let width = job.width as usize;
+    if width > 0 {
+        // A filter's area is clipped to a box sized from the canvas, so a thin
+        // strip could change how it looks. Pictures with filters are drawn whole.
+        let strips = if job.tree.filters().is_empty() { strip_count(job.height as usize) } else { 1 };
+        let rows = (job.height as usize).div_ceil(strips).max(1);
+        let queue: Vec<(usize, &mut [u32])> = pixels.chunks_mut(rows * width).enumerate().map(|(i, s)| (i * rows, s)).collect();
+        draw_strips(queue, job, transform);
     }
     Some(Frame {
         generation: job.generation,
@@ -133,6 +130,62 @@ fn render(job: &Job) -> Option<Frame> {
         pixels,
         took: start.elapsed(),
     })
+}
+
+/// How many strips to cut a render of `height` rows into, one per thread.
+fn strip_count(height: usize) -> usize {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
+    (height / MIN_STRIP_ROWS).clamp(1, threads)
+}
+
+/// Draws each strip (its first row, its pixels) of the job's picture, on
+/// one thread per strip. Strips that a thread couldn't start for are drawn
+/// by the ones that did, or by this thread.
+fn draw_strips(strips: Vec<(usize, &mut [u32])>, job: &Job, transform: Transform) {
+    let helpers = strips.len() - 1;
+    let queue = Mutex::new(strips);
+    let work = || {
+        loop {
+            // A poisoned lock means another strip panicked; stop drawing.
+            let Some((top, strip)) = queue.lock().ok().and_then(|mut q| q.pop()) else { return };
+            draw_strip(strip, top, job, transform);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            if let Err(e) = std::thread::Builder::new().name("render strip".into()).spawn_scoped(scope, work) {
+                eprintln!("could not start a render thread: {e}");
+                break;
+            }
+        }
+        work();
+    });
+}
+
+/// Draws the rows of the picture from `top` on into `strip`, which holds
+/// whole rows of 0x00RRGGBB pixels.
+fn draw_strip(strip: &mut [u32], top: usize, job: &Job, transform: Transform) {
+    let width = job.width as usize;
+    let rows = strip.len() / width;
+    // From 0x00RRGGBB to the RGBA bytes resvg draws on.
+    for pixel in strip.iter_mut() {
+        let [_, r, g, b] = pixel.to_be_bytes();
+        *pixel = u32::from_ne_bytes([r, g, b, 255]);
+    }
+    {
+        // SAFETY: the bytes are the u32s of `strip`, which outlive this borrow.
+        // u8 needs no alignment and any byte value is a valid u8.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(strip.as_mut_ptr().cast::<u8>(), strip.len() * 4) };
+        if let Some(mut pixmap) = PixmapMut::from_bytes(bytes, job.width, rows as u32) {
+            let shifted = transform.post_translate(0.0, -(top as f32));
+            draw_visible(job.tree.root(), shifted, (job.width as f32, rows as f32), &mut pixmap);
+        }
+    }
+    // And back. The background is opaque, so premultiplied RGBA is already plain RGB.
+    for pixel in strip.iter_mut() {
+        let [r, g, b, _] = pixel.to_ne_bytes();
+        *pixel = u32::from_be_bytes([0, r, g, b]);
+    }
 }
 
 /// Draws the children of `group` like `resvg::render`, but skips the ones
@@ -201,9 +254,37 @@ fn paint_backdrop(pixels: &mut [u32], size: (u32, u32), picture: (f32, f32, f32,
     }
 }
 
+/// Finds the source pixel that destination pixel `d` samples, when a point
+/// drawn at `p` in the source is at `p * k + offset` in the destination.
+fn source_index(d: usize, k: f32, offset: f32, len: usize) -> Option<usize> {
+    let s = ((d as f32 + 0.5 - offset) / k).floor();
+    (s >= 0.0 && s < len as f32).then_some(s as usize)
+}
+
+/// The scale and offset that take source pixels (drawn at view `from`) to
+/// destination pixels (at view `to`), or None when `from` can't be undone.
+fn mapping(from: View, to: View) -> Option<(f32, (f32, f32))> {
+    (from.scale > 0.0).then(|| {
+        let k = to.scale / from.scale;
+        (k, (to.tx - from.tx * k, to.ty - from.ty * k))
+    })
+}
+
+/// True when `src` (drawn at view `from`) fills all of `dst_size` at view `to`.
+pub fn covers(src_size: (u32, u32), from: View, dst_size: (u32, u32), to: View) -> bool {
+    let Some((k, offset)) = mapping(from, to) else { return false };
+    let (sw, sh) = (src_size.0 as usize, src_size.1 as usize);
+    let (dw, dh) = (dst_size.0 as usize, dst_size.1 as usize);
+    // Source indexes grow with destination ones, so checking the corners is enough.
+    let fills = |len: usize, offset: f32, src_len: usize| {
+        len == 0 || (source_index(0, k, offset, src_len).is_some() && source_index(len - 1, k, offset, src_len).is_some())
+    };
+    fills(dw, offset.0, sw) && fills(dh, offset.1, sh)
+}
+
 /// Draws `src` (rendered at view `from`) into `dst` as it would look at view
 /// `to`, using nearest-neighbor sampling. Pixels that `src` doesn't cover get
-/// `background`.
+/// `background`, or are left as they are when it is None.
 pub fn blit_preview(
     src: &[u32],
     src_size: (u32, u32),
@@ -211,32 +292,33 @@ pub fn blit_preview(
     dst: &mut [u32],
     dst_size: (u32, u32),
     to: View,
-    background: u32,
+    background: Option<u32>,
 ) {
     let (sw, sh) = (src_size.0 as usize, src_size.1 as usize);
     let (dw, dh) = (dst_size.0 as usize, dst_size.1 as usize);
-    if src.len() < sw * sh || dst.len() < dw * dh || from.scale <= 0.0 {
-        dst.fill(background);
+    let mapped = mapping(from, to).filter(|_| src.len() >= sw * sh && dst.len() >= dw * dh);
+    let Some((k, offset)) = mapped else {
+        if let Some(color) = background {
+            dst.fill(color);
+        }
         return;
-    }
-
-    // A point drawn at `p` in the source is at `p * k + offset` in the destination.
-    let k = to.scale / from.scale;
-    let offset = (to.tx - from.tx * k, to.ty - from.ty * k);
-    let source_index = |d: usize, offset: f32, len: usize| -> Option<usize> {
-        let s = ((d as f32 + 0.5 - offset) / k).floor();
-        (s >= 0.0 && s < len as f32).then_some(s as usize)
     };
 
-    let columns: Vec<Option<usize>> = (0..dw).map(|x| source_index(x, offset.0, sw)).collect();
+    let columns: Vec<Option<usize>> = (0..dw).map(|x| source_index(x, k, offset.0, sw)).collect();
     for (y, row) in dst.chunks_exact_mut(dw).take(dh).enumerate() {
-        let Some(sy) = source_index(y, offset.1, sh) else {
-            row.fill(background);
+        let Some(sy) = source_index(y, k, offset.1, sh) else {
+            if let Some(color) = background {
+                row.fill(color);
+            }
             continue;
         };
         let src_row = &src[sy * sw..(sy + 1) * sw];
         for (pixel, column) in row.iter_mut().zip(&columns) {
-            *pixel = column.map_or(background, |sx| src_row[sx]);
+            match (column, background) {
+                (Some(sx), _) => *pixel = src_row[*sx],
+                (None, Some(color)) => *pixel = color,
+                (None, None) => {}
+            }
         }
     }
 }
@@ -259,7 +341,7 @@ mod tests {
     #[test]
     fn same_view_copies() {
         let mut dst = vec![0; 8];
-        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(1.0, 0.0, 0.0), BG);
+        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(1.0, 0.0, 0.0), Some(BG));
         assert_eq!(dst, source());
     }
 
@@ -267,21 +349,21 @@ mod tests {
     fn pan_shifts_and_fills_background() {
         let mut dst = vec![0; 8];
         let from = view(2.0, 10.0, 10.0);
-        blit_preview(&source(), (4, 2), from, &mut dst, (4, 2), from.pan(1.0, 1.0), BG);
+        blit_preview(&source(), (4, 2), from, &mut dst, (4, 2), from.pan(1.0, 1.0), Some(BG));
         assert_eq!(dst, vec![BG, BG, BG, BG, BG, 0, 1, 2]);
     }
 
     #[test]
     fn zoom_in_2x_repeats_pixels() {
         let mut dst = vec![0; 8];
-        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(2.0, 0.0, 0.0), BG);
+        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(2.0, 0.0, 0.0), Some(BG));
         assert_eq!(dst, vec![0, 0, 1, 1, 0, 0, 1, 1]);
     }
 
     #[test]
     fn zoom_out_2x_samples_and_fills_background() {
         let mut dst = vec![0; 8];
-        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(0.5, 0.0, 0.0), BG);
+        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(0.5, 0.0, 0.0), Some(BG));
         // Each destination pixel samples the center of a 2x2 source block.
         assert_eq!(dst, vec![5, 7, BG, BG, BG, BG, BG, BG]);
     }
@@ -289,7 +371,7 @@ mod tests {
     #[test]
     fn different_window_size() {
         let mut dst = vec![0; 6];
-        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (2, 3), view(1.0, 0.0, 0.0), BG);
+        blit_preview(&source(), (4, 2), view(1.0, 0.0, 0.0), &mut dst, (2, 3), view(1.0, 0.0, 0.0), Some(BG));
         assert_eq!(dst, vec![0, 1, 4, 5, BG, BG]);
     }
 
@@ -361,9 +443,75 @@ mod tests {
     }
 
     #[test]
+    fn no_background_keeps_uncovered_pixels() {
+        let mut dst = vec![9; 8];
+        let from = view(2.0, 10.0, 10.0);
+        blit_preview(&source(), (4, 2), from, &mut dst, (4, 2), from.pan(1.0, 1.0), None);
+        assert_eq!(dst, vec![9, 9, 9, 9, 9, 0, 1, 2]);
+    }
+
+    #[test]
+    fn covers_only_when_nothing_is_left_uncovered() {
+        let v = view(1.0, 0.0, 0.0);
+        assert!(covers((4, 2), v, (4, 2), v));
+        assert!(covers((4, 2), v, (4, 2), view(2.0, 0.0, 0.0)));
+        assert!(!covers((4, 2), v, (4, 2), view(0.5, 0.0, 0.0)));
+        assert!(!covers((4, 2), v, (4, 2), v.pan(1.0, 0.0)));
+        assert!(!covers((4, 2), v, (2, 3), v));
+    }
+
+    #[test]
+    fn strips_draw_the_same_as_one_piece() {
+        // Shapes, a see-through group, a gradient and a mask, all crossing strip edges.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="200">
+            <linearGradient id="g" x2="0" y2="1"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <mask id="m"><circle cx="30" cy="100" r="60" fill="white"/></mask>
+            <rect x="5" y="5" width="50" height="190" fill="url(#g)" mask="url(#m)"/>
+            <g opacity="0.5"><path d="M0 30 L60 170" stroke="green" stroke-width="7"/></g>
+            <circle cx="30" cy="64" r="20" fill="none" stroke="black" stroke-width="3"/>
+        </svg>"#;
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        assert!(tree.filters().is_empty());
+        let (width, height) = (60, 200);
+        let job = Job {
+            generation: 1,
+            doc: 1,
+            tree: Arc::new(tree),
+            base: Transform::identity(),
+            picture_size: (60.0, 200.0),
+            view: view(1.0, 0.0, 0.0),
+            width,
+            height,
+            backdrop: Backdrop { canvas: 0xFFFFFF, picture: Fill::Solid(0xFFFFFF) },
+        };
+        let mut expected = resvg::tiny_skia::Pixmap::new(width, height).unwrap();
+        expected.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(&job.tree, Transform::identity(), &mut expected.as_mut());
+        let mut pixels = vec![0xFFFFFF; (width * height) as usize];
+        let strips: Vec<(usize, &mut [u32])> = pixels.chunks_mut(37 * width as usize).enumerate().map(|(i, s)| (i * 37, s)).collect();
+        assert!(strips.len() > 1);
+        draw_strips(strips, &job, Transform::identity());
+        let diffs: Vec<u8> = expected
+            .pixels()
+            .iter()
+            .zip(&pixels)
+            .map(|(e, &p)| {
+                let [_, r, g, b] = p.to_be_bytes();
+                e.red().abs_diff(r).max(e.green().abs_diff(g)).max(e.blue().abs_diff(b))
+            })
+            .collect();
+        // tiny-skia cuts a curve where it leaves the canvas, which smooths the
+        // edge pixels of a shape crossing a strip edge a little differently.
+        // Nothing else may change.
+        let changed = diffs.iter().filter(|&&d| d > 2).count();
+        let worst = diffs.iter().copied().max().unwrap_or(0);
+        assert!(changed * 100 <= diffs.len() / 2 && worst <= 48, "{changed} pixels differ, by up to {worst}");
+    }
+
+    #[test]
     fn short_buffers_fill_background() {
         let mut dst = vec![0; 8];
-        blit_preview(&[1, 2], (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(1.0, 0.0, 0.0), BG);
+        blit_preview(&[1, 2], (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(1.0, 0.0, 0.0), Some(BG));
         assert_eq!(dst, vec![BG; 8]);
     }
 }
