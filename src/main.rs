@@ -23,6 +23,8 @@ pub enum AppEvent {
     Loaded { id: u64, path: Option<PathBuf>, result: Result<loader::Document, loader::LoadError> },
     /// Next or Previous picked this file; its load is still running.
     Resolved { id: u64, path: PathBuf },
+    /// The open file, parsed again with its effects the other way, is ready.
+    Prepared { id: u64, result: Result<loader::Document, loader::LoadError> },
     /// The app icon is ready to put on the window.
     Icons(icon::IconImages),
     /// The open file changed on disk.

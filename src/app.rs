@@ -3,6 +3,8 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use softbuffer::{Context, Surface};
@@ -70,6 +72,9 @@ pub struct App {
     /// True when the load with `load_id` replaces a file that was just
     /// deleted. If it fails, the deleted picture leaves the screen.
     load_after_delete: bool,
+    /// True when the load with `load_id` turns effects on or off. The
+    /// document it replaces is kept as `prepared`, to turn them back at once.
+    load_is_toggle: bool,
     /// After a reload, frames of the old version can still be shown as a
     /// preview until the new one is drawn.
     reload_of: Option<u64>,
@@ -123,13 +128,30 @@ pub struct App {
     /// drawn. Off for every newly opened file until the user turns them on,
     /// since they can take seconds to draw.
     effects: bool,
-    /// Counts opened documents, so renders of an older one can be dropped.
+    /// Identifies the open document, so renders of another one can be dropped.
     doc_id: u64,
+    /// The last id handed out by `new_doc_id`.
+    doc_counter: u64,
+    /// The open file parsed with its effects the other way, kept ready in
+    /// the background so turning them on or off is instant.
+    prepared: Option<Prepared>,
+    /// Counts prepare loads, so one for an older document is dropped.
+    prepare_id: u64,
+    /// True once a prepare load was started for the open document.
+    prepare_tried: bool,
+    /// The background render on its way.
+    idle_in_flight: Option<Idle>,
+    /// A background render there wasn't memory for, so it isn't tried again.
+    idle_failed: Option<Target>,
     /// The last sharp render. While the view moves it is shown scaled and shifted.
     frame: Option<Frame>,
     /// A small copy of the last render of the whole picture at the fit view.
     /// It fills the edges that `frame` doesn't reach, as when zooming out.
     overview: Option<Frame>,
+    /// A small render of the whole drawing, for SVGs that draw outside their
+    /// page. It fills what even `overview` doesn't reach, so zooming out
+    /// never shows empty canvas where there is something to draw.
+    whole: Option<Frame>,
     /// Counts submitted render jobs.
     generation: u64,
     /// The newest job sent to the render thread, until its result arrives.
@@ -171,6 +193,7 @@ impl App {
             load_id: 0,
             load_is_reload: false,
             load_after_delete: false,
+            load_is_toggle: false,
             reload_of: None,
             reload_at: None,
             watcher: None,
@@ -203,8 +226,15 @@ impl App {
             doc: None,
             effects: false,
             doc_id: 0,
+            doc_counter: 0,
+            prepared: None,
+            prepare_id: 0,
+            prepare_tried: false,
+            idle_in_flight: None,
+            idle_failed: None,
             frame: None,
             overview: None,
+            whole: None,
             generation: 0,
             in_flight: None,
             settle_at: None,
@@ -239,6 +269,7 @@ impl App {
         self.load_id += 1;
         self.load_is_reload = reload;
         self.load_after_delete = false;
+        self.load_is_toggle = false;
         self.nav_resolving = false;
         self.nav_queued = 0;
         self.loading = true;
@@ -253,8 +284,9 @@ impl App {
         }
     }
 
-    /// Parses the open picture again with its effects turned on or off,
-    /// keeping the zoom and position.
+    /// Turns the open picture's effects on or off, keeping the zoom and
+    /// position. Uses the version prepared in the background when it is
+    /// ready, and parses the file again otherwise.
     fn toggle_effects(&mut self) {
         let Some(doc) = self.doc.as_ref().filter(|doc| doc.has_effects) else { return };
         let source = match (&doc.path, &doc.pasted) {
@@ -263,9 +295,180 @@ impl App {
             (None, None) => return,
         };
         self.effects = !self.effects;
+        let effects = self.effects;
+        if !self.loading
+            && let Some(prepared) = self.prepared.take_if(|p| p.doc.effects == effects)
+        {
+            self.swap_in(prepared);
+            return;
+        }
         self.reload_at = None;
-        self.start_load(source, true, self.effects);
+        self.start_load(source, true, effects);
+        self.load_is_toggle = true;
         self.request_redraw();
+    }
+
+    /// Shows the prepared document in place of the open one, which becomes
+    /// the prepared one in turn.
+    fn swap_in(&mut self, prepared: Prepared) {
+        eprintln!("effects {}: using the prepared picture", if prepared.doc.effects { "on" } else { "off" });
+        self.stop_idle();
+        let old_id = self.doc_id;
+        let old_doc = self.doc.replace(prepared.doc);
+        self.doc_id = prepared.id;
+        let target = self.target();
+        let old_frame = match prepared.frame.filter(|f| frame_holds(f, &target)) {
+            Some(ready) => {
+                self.reload_of = None;
+                self.frame.replace(ready).filter(|f| f.doc == old_id)
+            }
+            // Not drawn for this view yet: the old picture stays as the preview until it is.
+            None => {
+                self.reload_of = Some(old_id);
+                None
+            }
+        };
+        self.prepared = old_doc.map(|doc| Prepared { doc, id: old_id, frame: old_frame });
+        self.settle_at = Some(Instant::now());
+        self.request_redraw();
+    }
+
+    /// A new id for a document.
+    fn new_doc_id(&mut self) -> u64 {
+        self.doc_counter += 1;
+        self.doc_counter
+    }
+
+    /// Drops the prepared document and stops the background work on the
+    /// open one, which is about to change.
+    fn forget_prepared(&mut self) {
+        self.prepared = None;
+        self.prepare_id += 1;
+        self.prepare_tried = false;
+        self.idle_failed = None;
+        self.stop_idle();
+    }
+
+    /// Stops the background render, if one is on its way.
+    fn stop_idle(&mut self) {
+        if let Some(idle) = self.idle_in_flight.take() {
+            idle.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn on_prepared(&mut self, result: Result<Document, loader::LoadError>) {
+        let Ok(doc) = result else { return };
+        if self.doc.as_ref().is_some_and(|open| open.effects != doc.effects) {
+            eprintln!("prepared {} with effects {}", doc.name, if doc.effects { "on" } else { "off" });
+            let id = self.new_doc_id();
+            self.prepared = Some(Prepared { doc, id, frame: None });
+            self.schedule_background();
+        }
+    }
+
+    /// Starts the next piece of background work, once the picture on screen
+    /// is sharp and nothing else is drawing: first the open file is parsed
+    /// with its effects the other way, then the whole drawing is drawn small,
+    /// then the area around the window, then the prepared picture. One
+    /// render at a time, so the worker's "newest job wins" never drops one.
+    fn schedule_background(&mut self) {
+        if self.settle_at.is_some() || self.in_flight.is_some() || self.idle_in_flight.is_some() || self.loading {
+            return;
+        }
+        let target = self.target();
+        let Some(doc) = &self.doc else { return };
+        if !self.frame.as_ref().is_some_and(|f| frame_holds(f, &target)) {
+            return;
+        }
+        if doc.has_effects && self.prepared.is_none() && !self.prepare_tried {
+            let source = match (&doc.path, &doc.pasted) {
+                (Some(path), _) => Some(Source::File(path.clone())),
+                (None, Some(text)) => Some(Source::Text(text.clone())),
+                (None, None) => None,
+            };
+            if let Some(source) = source {
+                self.prepare_tried = true;
+                loader::spawn_prepare(self.prepare_id, source, !doc.effects, self.proxy.clone());
+            }
+        }
+
+        // The whole drawing, small, so zooming out shows what lies outside the page at once.
+        if let Some(bounds) = doc.bounds {
+            let has_whole = self.whole.as_ref().is_some_and(|f| f.doc == self.doc_id && f.backdrop == target.backdrop);
+            let (whole_view, whole_size) = view::cover(bounds, OVERVIEW_SIDE);
+            let whole = Target { view: whole_view, size: whole_size, ..target };
+            if !has_whole && self.idle_failed != Some(whole) {
+                let job = job_for(doc, whole, 0);
+                self.submit_idle(job, whole, IdleKind::Whole);
+                return;
+            }
+        }
+
+        // A quarter window more on every side, so moving a little stays sharp.
+        let (w, h) = target.size;
+        let (mx, my) = (w / 4, h / 4);
+        let around = Target {
+            view: target.view.pan(mx as f32, my as f32),
+            size: (w + 2 * mx, h + 2 * my),
+            ..target
+        };
+        let has_around = self.frame.as_ref().is_some_and(|f| frame_holds(f, &around));
+        if !has_around && self.idle_failed != Some(around) {
+            let job = job_for(doc, around, 0);
+            self.submit_idle(job, around, IdleKind::Around);
+            return;
+        }
+
+        // Also drawn wider, so moving a little doesn't make it out of date.
+        if let Some(prepared) = &self.prepared {
+            let has_it = prepared.frame.as_ref().is_some_and(|f| frame_holds(f, &Target { doc: prepared.id, ..target }));
+            let wanted = Target { doc: prepared.id, ..around };
+            if !has_it && self.idle_failed != Some(wanted) {
+                let job = job_for(&prepared.doc, wanted, 0);
+                self.submit_idle(job, wanted, IdleKind::Prepared);
+            }
+        }
+    }
+
+    fn submit_idle(&mut self, mut job: Job, target: Target, kind: IdleKind) {
+        self.generation += 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        job.generation = self.generation;
+        job.stop = Some(stop.clone());
+        job.idle = true;
+        self.idle_in_flight = Some(Idle { generation: self.generation, target, kind, stop });
+        self.renderer.submit_idle(job);
+    }
+
+    fn on_idle_rendered(&mut self, frame: Frame, kind: IdleKind) {
+        eprintln!("idle render {}x{}: {:?}", frame.width, frame.height, frame.took);
+        match kind {
+            // The wider picture replaces the window-sized one, if the view
+            // is still inside it.
+            IdleKind::Around if frame.doc == self.doc_id && frame_holds(&frame, &self.target()) => {
+                self.frame = Some(frame);
+                self.request_redraw();
+            }
+            IdleKind::Whole if frame.doc == self.doc_id => self.whole = Some(frame),
+            IdleKind::Prepared => {
+                if let Some(prepared) = self.prepared.as_mut().filter(|p| p.id == frame.doc) {
+                    prepared.frame = Some(frame);
+                }
+            }
+            _ => {}
+        }
+        self.schedule_background();
+    }
+
+    /// True when `rough`, a small picture for filling edges, may stand in
+    /// for the open picture: it is of the open document, the one before a
+    /// reload, or its prepared twin with effects the other way (close enough
+    /// for a moment), in the current colors.
+    fn can_fill_with(&self, rough: &Frame, backdrop: Backdrop) -> bool {
+        let doc_ok = rough.doc == self.doc_id
+            || Some(rough.doc) == self.reload_of
+            || self.prepared.as_ref().is_some_and(|p| p.id == rough.doc);
+        doc_ok && rough.backdrop == backdrop
     }
 
     /// Opens the next or previous SVG in the folder.
@@ -337,6 +540,7 @@ impl App {
 
     fn on_loaded(&mut self, path: Option<PathBuf>, result: Result<Document, loader::LoadError>) {
         let after_delete = std::mem::take(&mut self.load_after_delete);
+        let toggled = std::mem::take(&mut self.load_is_toggle);
         self.loading = false;
         self.nav_resolving = false;
         self.nav_queued = 0;
@@ -371,8 +575,15 @@ impl App {
 
         let old_id = self.doc_id;
         self.effects = doc.effects;
-        self.doc = Some(doc);
-        self.doc_id += 1;
+        let old_doc = self.doc.replace(doc);
+        self.doc_id = self.new_doc_id();
+        self.forget_prepared();
+        // After turning effects on or off, the version before is kept to turn them back.
+        if toggled
+            && let Some(old) = old_doc.filter(|old| old.effects != self.effects)
+        {
+            self.prepared = Some(Prepared { doc: old, id: old_id, frame: None });
+        }
         self.watch_doc();
         if self.editable_path().is_none() {
             self.close_menu();
@@ -393,6 +604,7 @@ impl App {
             self.reload_of = None;
             self.frame = None;
             self.overview = None;
+            self.whole = None;
             self.refit();
         }
     }
@@ -411,9 +623,11 @@ impl App {
     fn close_doc(&mut self) {
         self.doc = None;
         // Renders of the closed picture still on the way are dropped.
-        self.doc_id += 1;
+        self.doc_id = self.new_doc_id();
+        self.forget_prepared();
         self.frame = None;
         self.overview = None;
+        self.whole = None;
         self.reload_of = None;
         self.reload_at = None;
         self.watch_doc();
@@ -1246,27 +1460,24 @@ impl App {
         if target.size.0 == 0 || target.size.1 == 0 {
             return;
         }
-        let shown = self.frame.as_ref().is_some_and(|f| Target::of(f) == target);
+        let shown = self.frame.as_ref().is_some_and(|f| frame_holds(f, &target));
         let coming = self.in_flight.is_some_and(|(_, t)| t == target);
         if shown || coming {
             return;
         }
+        let job = job_for(doc, target, self.generation + 1);
+        // The user waits for this one; background work for the old view can go.
+        self.stop_idle();
         self.generation += 1;
         self.in_flight = Some((self.generation, target));
-        self.renderer.submit(Job {
-            generation: self.generation,
-            doc: self.doc_id,
-            tree: doc.tree.clone(),
-            base: doc.base,
-            picture_size: doc.size,
-            view: self.view,
-            width: target.size.0,
-            height: target.size.1,
-            backdrop: target.backdrop,
-        });
+        self.renderer.submit(job);
     }
 
     fn on_rendered(&mut self, frame: Frame) {
+        if let Some(idle) = self.idle_in_flight.take_if(|idle| idle.generation == frame.generation) {
+            self.on_idle_rendered(frame, idle.kind);
+            return;
+        }
         let latest = self.in_flight.is_some_and(|(generation, _)| generation == frame.generation);
         if !latest {
             eprintln!("render dropped: a newer job replaced it");
@@ -1275,7 +1486,7 @@ impl App {
         self.in_flight = None;
         eprintln!("render {}x{}: {:?}", frame.width, frame.height, frame.took);
 
-        let current = Target::of(&frame) == self.target();
+        let current = frame_holds(&frame, &self.target());
         // A render for an old view is dropped, unless there is nothing better
         // to preview from, as when the user moves before the first picture.
         let nothing_better = self.frame.as_ref().is_none_or(|f| f.doc != self.doc_id);
@@ -1291,9 +1502,16 @@ impl App {
         if !current && self.settle_at.is_none() {
             self.settle_at = Some(Instant::now());
         }
+        self.schedule_background();
     }
 
     fn on_render_failed(&mut self, generation: u64) {
+        if let Some(idle) = self.idle_in_flight.take_if(|idle| idle.generation == generation) {
+            eprintln!("no memory for a background render");
+            self.idle_failed = Some(idle.target);
+            self.schedule_background();
+            return;
+        }
         if self.in_flight.is_some_and(|(newest, _)| newest == generation) {
             // Clear it, so the same view can be asked for again.
             self.in_flight = None;
@@ -1304,6 +1522,9 @@ impl App {
     fn redraw(&mut self) {
         let target = self.target();
         let scene = self.scene();
+        // Rough pictures for where the frame doesn't reach: the whole drawing,
+        // then the sharper fit view over it.
+        let rough = [&self.whole, &self.overview].map(|r| r.as_ref().filter(|r| self.can_fill_with(r, target.backdrop)));
         let Some(gfx) = &mut self.gfx else { return };
         let size = (self.viewport.width, self.viewport.height);
         let (Some(w), Some(h)) = (NonZeroU32::new(size.0), NonZeroU32::new(size.1)) else {
@@ -1324,22 +1545,24 @@ impl App {
         };
         let canvas = target.backdrop.canvas;
         let sharp = match &self.frame {
-            Some(f) if Target::of(f) == target && f.pixels.len() == buffer.len() => {
-                buffer.copy_from_slice(&f.pixels);
+            Some(f) if frame_holds(f, &target) => {
+                if f.view == target.view && (f.width, f.height) == size && f.pixels.len() == buffer.len() {
+                    buffer.copy_from_slice(&f.pixels);
+                } else {
+                    // A picture drawn wider than the window: cut the window out of it.
+                    render::blit_preview(&f.pixels, (f.width, f.height), f.view, &mut buffer, size, self.view, Some(canvas));
+                }
                 true
             }
             Some(f) if f.doc == self.doc_id || Some(f.doc) == self.reload_of => {
                 let from = (f.width, f.height);
                 let mut background = Some(canvas);
-                // Where the frame doesn't reach, a rough picture beats the plain canvas.
-                let overview = self.overview.as_ref().filter(|o| {
-                    (o.doc == self.doc_id || Some(o.doc) == self.reload_of) && o.backdrop == target.backdrop
-                });
-                if let Some(o) = overview
-                    && !render::covers(from, f.view, size, self.view)
-                {
-                    render::blit_preview(&o.pixels, (o.width, o.height), o.view, &mut buffer, size, self.view, background);
-                    background = None;
+                // Where the frame doesn't reach, rough pictures beat the plain canvas.
+                if !render::covers(from, f.view, size, self.view) {
+                    for r in rough.into_iter().flatten() {
+                        render::blit_preview(&r.pixels, (r.width, r.height), r.view, &mut buffer, size, self.view, background);
+                        background = None;
+                    }
                 }
                 render::blit_preview(&f.pixels, from, f.view, &mut buffer, size, self.view, background);
                 false
@@ -1369,6 +1592,59 @@ impl App {
             eprintln!("first picture {:?} after start", self.started.elapsed());
         }
     }
+}
+
+/// A render job drawing `doc` for `target`.
+fn job_for(doc: &Document, target: Target, generation: u64) -> Job {
+    Job {
+        generation,
+        doc: target.doc,
+        tree: doc.tree.clone(),
+        base: doc.base,
+        picture_size: doc.size,
+        view: target.view,
+        width: target.size.0,
+        height: target.size.1,
+        backdrop: target.backdrop,
+        stop: None,
+        idle: false,
+    }
+}
+
+/// True when `frame` gives the same pixels as a render for `target`: it is
+/// of the same document and colors, at the same zoom, and covers the window.
+fn frame_holds(frame: &Frame, target: &Target) -> bool {
+    frame.doc == target.doc
+        && frame.backdrop == target.backdrop
+        && render::holds((frame.width, frame.height), frame.view, target.size, target.view)
+}
+
+/// What a background render is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IdleKind {
+    /// The open picture, with a margin around the window.
+    Around,
+    /// The whole drawing, small, for zooming out.
+    Whole,
+    /// The prepared picture, with effects the other way.
+    Prepared,
+}
+
+/// A background render on its way.
+struct Idle {
+    generation: u64,
+    /// What it is drawn for, so a failed one isn't tried again.
+    target: Target,
+    kind: IdleKind,
+    /// Set to stop it.
+    stop: Arc<AtomicBool>,
+}
+
+/// The open file parsed with its effects the other way, and a render of it.
+struct Prepared {
+    doc: Document,
+    id: u64,
+    frame: Option<Frame>,
 }
 
 /// A copy of `frame` shrunk so its longest side is at most `OVERVIEW_SIDE`.
@@ -1401,17 +1677,6 @@ struct Target {
     view: View,
     size: (u32, u32),
     backdrop: Backdrop,
-}
-
-impl Target {
-    fn of(frame: &Frame) -> Target {
-        Target {
-            doc: frame.doc,
-            view: frame.view,
-            size: (frame.width, frame.height),
-            backdrop: frame.backdrop,
-        }
-    }
 }
 
 impl ApplicationHandler<AppEvent> for App {
@@ -1480,6 +1745,8 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Loaded { path, result, .. } => self.on_loaded(path, result),
             AppEvent::Resolved { id, path } if id == self.load_id => self.on_resolved(path),
             AppEvent::Resolved { .. } => {}
+            AppEvent::Prepared { id, result } if id == self.prepare_id => self.on_prepared(result),
+            AppEvent::Prepared { .. } => eprintln!("prepare dropped: the open picture changed"),
             AppEvent::FileChanged(path) => {
                 if self.doc.as_ref().is_some_and(|doc| doc.path.as_ref() == Some(&path)) {
                     self.reload_at = Some(Instant::now() + RELOAD_DELAY);
@@ -1559,6 +1826,7 @@ impl ApplicationHandler<AppEvent> for App {
         if self.settle_at.is_some_and(|at| now >= at) {
             self.settle_at = None;
             self.request_sharp();
+            self.schedule_background();
         }
         if self.banner.as_ref().is_some_and(|b| now >= b.until) {
             self.banner = None;

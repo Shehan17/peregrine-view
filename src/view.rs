@@ -101,6 +101,19 @@ impl View {
     }
 }
 
+/// A view that draws the area `bounds` (x, y, width, height in SVG units)
+/// into an image whose longest side is `side` pixels, and that image's size.
+pub fn cover(bounds: (f32, f32, f32, f32), side: f32) -> (View, (u32, u32)) {
+    let (x, y, w, h) = bounds;
+    let longest = w.max(h);
+    if !(longest.is_finite() && longest > 0.0 && side > 0.0) {
+        return (View::default(), (1, 1));
+    }
+    let scale = side / longest;
+    let size = |len: f32| ((len * scale).ceil() as u32).max(1);
+    (View { scale, tx: -x * scale, ty: -y * scale }, (size(w), size(h)))
+}
+
 /// Fits `content` inside `viewport` with `margin` on every side, centered.
 /// Small content is scaled up. Falls back to no margin when the viewport is
 /// too small for it, and to the identity view when the content has no size.
@@ -282,5 +295,16 @@ mod tests {
         assert_eq!(fit((0.0, 10.0), (100.0, 100.0), 0.0), View::default());
         assert_eq!(fit((f32::NAN, 10.0), (100.0, 100.0), 0.0), View::default());
         assert_eq!(fit((10.0, 10.0), (0.0, 100.0), 0.0), View::default());
+    }
+
+    #[test]
+    fn cover_fits_the_longest_side() {
+        let (view, size) = cover((-100.0, 50.0, 400.0, 200.0), 1000.0);
+        assert_eq!(size, (1000, 500));
+        assert!(approx(view.scale, 2.5));
+        // The area's corner lands on the image's corner.
+        assert!(approx(-100.0 * view.scale + view.tx, 0.0));
+        assert!(approx(50.0 * view.scale + view.ty, 0.0));
+        assert_eq!(cover((0.0, 0.0, 0.0, 0.0), 1000.0), (View::default(), (1, 1)));
     }
 }

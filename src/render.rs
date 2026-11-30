@@ -1,5 +1,6 @@
 //! The render worker thread, plus the cheap preview blit used while the view moves.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +45,18 @@ pub struct Job {
     pub width: u32,
     pub height: u32,
     pub backdrop: Backdrop,
+    /// Set to stop the render early, when it is no longer wanted. A stopped
+    /// render sends nothing.
+    pub stop: Option<Arc<AtomicBool>>,
+    /// True for work done ahead in the background, which leaves most threads
+    /// to the renders the user is waiting for.
+    pub idle: bool,
+}
+
+impl Job {
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
 }
 
 /// A finished render: window pixels as 0x00RRGGBB, for the view it was drawn at.
@@ -60,20 +73,34 @@ pub struct Frame {
 
 pub struct Renderer {
     jobs: Sender<Job>,
+    /// Background work: drawn on its own thread, so it never holds up `jobs`.
+    idle_jobs: Sender<Job>,
 }
 
 impl Renderer {
     pub fn spawn(proxy: EventLoopProxy<AppEvent>) -> std::io::Result<Renderer> {
         let (jobs, rx) = mpsc::channel();
+        let idle_proxy = proxy.clone();
         std::thread::Builder::new()
             .name("render".into())
             .spawn(move || worker(rx, proxy))?;
-        Ok(Renderer { jobs })
+        let (idle_jobs, idle_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("render-idle".into())
+            .spawn(move || worker(idle_rx, idle_proxy))?;
+        Ok(Renderer { jobs, idle_jobs })
     }
 
     pub fn submit(&self, job: Job) {
         if self.jobs.send(job).is_err() {
             eprintln!("render thread has stopped");
+        }
+    }
+
+    /// Draws `job` in the background, next to the renders the user waits for.
+    pub fn submit_idle(&self, job: Job) {
+        if self.idle_jobs.send(job).is_err() {
+            eprintln!("idle render thread has stopped");
         }
     }
 }
@@ -84,7 +111,12 @@ fn worker(rx: Receiver<Job>, proxy: EventLoopProxy<AppEvent>) {
         while let Ok(newer) = rx.try_recv() {
             job = newer;
         }
-        let event = match render(&job) {
+        let rendered = render(&job);
+        if job.stopped() {
+            eprintln!("idle render stopped");
+            continue;
+        }
+        let event = match rendered {
             Some(frame) => AppEvent::Rendered(frame),
             None => {
                 eprintln!("could not allocate a {}x{} render", job.width, job.height);
@@ -115,7 +147,7 @@ fn render(job: &Job) -> Option<Frame> {
     if width > 0 {
         // A filter's area is clipped to a box sized from the canvas, so a thin
         // strip could change how it looks. Pictures with filters are drawn whole.
-        let strips = if job.tree.filters().is_empty() { strip_count(job.height as usize) } else { 1 };
+        let strips = if job.tree.filters().is_empty() { strip_count(job.height as usize, job.idle) } else { 1 };
         let rows = (job.height as usize).div_ceil(strips).max(1);
         let queue: Vec<(usize, &mut [u32])> = pixels.chunks_mut(rows * width).enumerate().map(|(i, s)| (i * rows, s)).collect();
         draw_strips(queue, job, transform);
@@ -133,8 +165,12 @@ fn render(job: &Job) -> Option<Frame> {
 }
 
 /// How many strips to cut a render of `height` rows into, one per thread.
-fn strip_count(height: usize) -> usize {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
+/// Background work gets half the threads.
+fn strip_count(height: usize, idle: bool) -> usize {
+    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
+    if idle {
+        threads = (threads / 2).max(1);
+    }
     (height / MIN_STRIP_ROWS).clamp(1, threads)
 }
 
@@ -178,7 +214,8 @@ fn draw_strip(strip: &mut [u32], top: usize, job: &Job, transform: Transform) {
         let bytes = unsafe { std::slice::from_raw_parts_mut(strip.as_mut_ptr().cast::<u8>(), strip.len() * 4) };
         if let Some(mut pixmap) = PixmapMut::from_bytes(bytes, job.width, rows as u32) {
             let shifted = transform.post_translate(0.0, -(top as f32));
-            draw_visible(job.tree.root(), shifted, (job.width as f32, rows as f32), &mut pixmap);
+            let stop = job.stop.as_deref();
+            draw_visible(job.tree.root(), shifted, (job.width as f32, rows as f32), stop, &mut pixmap);
         }
     }
     // And back. The background is opaque, so premultiplied RGBA is already plain RGB.
@@ -192,8 +229,12 @@ fn draw_strip(strip: &mut [u32], top: usize, job: &Job, transform: Transform) {
 /// that lie fully outside the `window` (width, height). resvg draws a blurred
 /// or see-through group into a layer as big as the whole group, even where
 /// it is off screen, so drawings left outside the page can take seconds.
-fn draw_visible(group: &usvg::Group, root: Transform, window: (f32, f32), pixmap: &mut PixmapMut) {
+/// Stops between nodes once `stop` is set.
+fn draw_visible(group: &usvg::Group, root: Transform, window: (f32, f32), stop: Option<&AtomicBool>, pixmap: &mut PixmapMut) {
     for node in group.children() {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return;
+        }
         // The bounds include strokes and filter regions. A node with none draws nothing.
         let Some(bbox) = node.abs_layer_bounding_box() else { continue };
         let Some(r) = bbox.transform(root) else { continue };
@@ -204,7 +245,7 @@ fn draw_visible(group: &usvg::Group, root: Transform, window: (f32, f32), pixmap
         if let usvg::Node::Group(g) = node
             && !g.should_isolate()
         {
-            draw_visible(g, root, window, pixmap);
+            draw_visible(g, root, window, stop, pixmap);
             continue;
         }
         // render_node starts from the node's parent transform and moves the node
@@ -280,6 +321,12 @@ pub fn covers(src_size: (u32, u32), from: View, dst_size: (u32, u32), to: View) 
         len == 0 || (source_index(0, k, offset, src_len).is_some() && source_index(len - 1, k, offset, src_len).is_some())
     };
     fills(dw, offset.0, sw) && fills(dh, offset.1, sh)
+}
+
+/// True when `src` (drawn at view `from`) holds all of `dst_size` at view
+/// `to` at the same zoom, so cutting it out gives the pixels a render would.
+pub fn holds(src_size: (u32, u32), from: View, dst_size: (u32, u32), to: View) -> bool {
+    from.scale == to.scale && covers(src_size, from, dst_size, to)
 }
 
 /// Draws `src` (rendered at view `from`) into `dst` as it would look at view
@@ -406,6 +453,8 @@ mod tests {
             width: 4,
             height: 4,
             backdrop: Backdrop { canvas: 0x111111, picture: Fill::Solid(0xFFFFFF) },
+            stop: None,
+            idle: false,
         };
         let frame = render(&job).unwrap();
         assert_eq!(frame.generation, 7);
@@ -435,7 +484,7 @@ mod tests {
         let mut expected = resvg::tiny_skia::Pixmap::new(48, 36).unwrap();
         resvg::render(&tree, transform, &mut expected.as_mut());
         let mut actual = resvg::tiny_skia::Pixmap::new(48, 36).unwrap();
-        draw_visible(tree.root(), transform, (48.0, 36.0), &mut actual.as_mut());
+        draw_visible(tree.root(), transform, (48.0, 36.0), None, &mut actual.as_mut());
         // Moving to the bounds' corner and back can round a pixel's edge by one step.
         let worst = expected.data().iter().zip(actual.data()).map(|(a, b)| a.abs_diff(*b)).max();
         assert!(worst <= Some(2), "pixels differ by up to {worst:?}");
@@ -483,6 +532,8 @@ mod tests {
             width,
             height,
             backdrop: Backdrop { canvas: 0xFFFFFF, picture: Fill::Solid(0xFFFFFF) },
+            stop: None,
+            idle: false,
         };
         let mut expected = resvg::tiny_skia::Pixmap::new(width, height).unwrap();
         expected.fill(resvg::tiny_skia::Color::WHITE);
@@ -506,6 +557,69 @@ mod tests {
         let changed = diffs.iter().filter(|&&d| d > 2).count();
         let worst = diffs.iter().copied().max().unwrap_or(0);
         assert!(changed * 100 <= diffs.len() / 2 && worst <= 48, "{changed} pixels differ, by up to {worst}");
+    }
+
+    #[test]
+    fn holds_only_at_the_same_zoom() {
+        let v = view(1.0, 2.0, 2.0);
+        assert!(holds((8, 6), v, (4, 2), v.pan(-2.0, -2.0)));
+        assert!(holds((8, 6), v, (4, 2), v.pan(-1.0, 0.0)));
+        assert!(!holds((8, 6), v, (4, 2), v.pan(1.0, 0.0)));
+        assert!(!holds((8, 6), v, (4, 2), view(2.0, 2.0, 2.0)));
+    }
+
+    /// A job drawing `svg` (80 x 60) with shapes reaching past every window edge.
+    fn wide_job(svg: &str, view: View, (width, height): (u32, u32), stop: Option<Arc<AtomicBool>>) -> Job {
+        Job {
+            generation: 1,
+            doc: 1,
+            tree: Arc::new(usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap()),
+            base: Transform::identity(),
+            picture_size: (80.0, 60.0),
+            view,
+            width,
+            height,
+            backdrop: Backdrop { canvas: 0x222222, picture: Fill::Checker { light: 0xFFFFFF, dark: 0xCCCCCC, cell: 4 } },
+            stop,
+            idle: true,
+        }
+    }
+
+    const WIDE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60">
+        <circle cx="40" cy="30" r="38" fill="orange" stroke="black" stroke-width="3"/>
+        <g opacity="0.5"><path d="M-10 0 L90 60" stroke="blue" stroke-width="5"/></g>
+        <rect x="10" y="10" width="15" height="40" fill="green"/>
+    </svg>"#;
+
+    #[test]
+    fn a_cut_out_of_a_wider_render_matches_a_window_render() {
+        let v = view(1.5, -12.0, -9.0);
+        let window = render(&wide_job(WIDE, v, (64, 48), None)).unwrap();
+        // A quarter window more on every side, as App draws in the background.
+        let wide = render(&wide_job(WIDE, v.pan(16.0, 12.0), (96, 72), None)).unwrap();
+        assert!(holds((wide.width, wide.height), wide.view, (64, 48), v));
+        let mut cut = vec![0; 64 * 48];
+        blit_preview(&wide.pixels, (wide.width, wide.height), wide.view, &mut cut, (64, 48), v, None);
+        let diffs: Vec<u8> = cut
+            .iter()
+            .zip(&window.pixels)
+            .map(|(a, b)| a.to_be_bytes().iter().zip(b.to_be_bytes()).map(|(x, y)| x.abs_diff(y)).max().unwrap_or(0))
+            .collect();
+        // The two are cut into strips at other rows, which smooths a few
+        // edge pixels differently, as in `strips_draw_the_same_as_one_piece`.
+        let changed = diffs.iter().filter(|&&d| d > 2).count();
+        let worst = diffs.iter().copied().max().unwrap_or(0);
+        assert!(changed * 100 <= diffs.len() / 2 && worst <= 48, "{changed} pixels differ, by up to {worst}");
+    }
+
+    #[test]
+    fn a_stopped_job_draws_nothing() {
+        let v = view(1.0, 0.0, 0.0);
+        let job = wide_job(WIDE, v, (80, 60), Some(Arc::new(AtomicBool::new(true))));
+        assert!(job.stopped());
+        let empty = r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"/>"#;
+        let backdrop_only = render(&wide_job(empty, v, (80, 60), None)).unwrap();
+        assert_eq!(render(&job).unwrap().pixels, backdrop_only.pixels);
     }
 
     #[test]

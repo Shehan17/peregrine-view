@@ -21,7 +21,8 @@ The name comes from the peregrine falcon, the fastest animal, with very sharp ey
 - **Next and previous.** Step through the other SVGs in the same folder.
 - **Auto reload.** When the file changes on disk, the picture updates and keeps your zoom and position.
 - **Backgrounds.** Checkerboard, white or dark behind the picture, and theme, white or dark around it. Both are remembered.
-- **Effects off by default.** Filters like blur and shadow can take seconds to draw, so they start off. SVGs that have them get an Effects button (sparkle) in the toolbar to turn them on.
+- **Effects off by default.** Filters like blur and shadow can take seconds to draw, so they start off. SVGs that have them get an Effects button (sparkle) in the toolbar to turn them on. The version with effects is drawn in the background after the file opens, so turning them on is usually instant.
+- **Sharp while moving.** After each sharp picture, a margin around the window is drawn in the background, so small pans stay sharp.
 - **Open in your editor** (Windows). Send the file to Inkscape, Illustrator or another app in one click.
 - **Delete** moves the file to the Recycle Bin or Trash, after asking.
 - **Handles real-world files.** Reads `.svgz`, UTF-16 files, files with no size or no `viewBox`, sizes in mm, cm or in, and linked images.

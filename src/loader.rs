@@ -49,6 +49,9 @@ pub struct Document {
     pub effects: bool,
     /// The SVG code, for pasted SVG code, so it can be parsed again.
     pub pasted: Option<String>,
+    /// Everything the SVG draws, page included, as (x, y, width, height) in
+    /// picture coordinates. None when it all lies on the page.
+    pub bounds: Option<(f32, f32, f32, f32)>,
 }
 
 #[derive(Debug)]
@@ -97,6 +100,22 @@ pub fn spawn_load(id: u64, source: Source, effects: bool, proxy: EventLoopProxy<
         });
     if let Err(e) = spawned {
         eprintln!("could not start loader thread: {e}");
+    }
+}
+
+/// Starts a thread that loads `source` with or without its `effects`, to
+/// have it ready for when the user turns them on or off. Sends the result,
+/// tagged with `id`, as `AppEvent::Prepared`.
+pub fn spawn_prepare(id: u64, source: Source, effects: bool, proxy: EventLoopProxy<AppEvent>) {
+    let spawned = std::thread::Builder::new().name("prepare".into()).spawn(move || {
+        let result = load(&source, effects);
+        if let Err(e) = &result {
+            eprintln!("prepare failed: {e:?}");
+        }
+        let _ = proxy.send_event(AppEvent::Prepared { id, result });
+    });
+    if let Err(e) = spawned {
+        eprintln!("could not start prepare thread: {e}");
     }
 }
 
@@ -193,7 +212,22 @@ fn parse(
     })?;
 
     let (size, base) = picture_size(&tree, &root)?;
-    Ok(Document { tree: Arc::new(tree), path, name, file_size: None, size, base, has_effects, effects, pasted: None })
+    let bounds = drawing_bounds(&tree, size, base);
+    Ok(Document { tree: Arc::new(tree), path, name, file_size: None, size, base, has_effects, effects, pasted: None, bounds })
+}
+
+/// The area everything in `tree` draws on, joined with the page (`size`), in
+/// picture coordinates. None when it all lies on the page. Drawings made in
+/// Inkscape often keep parts outside the page.
+fn drawing_bounds(tree: &usvg::Tree, size: (f32, f32), base: Transform) -> Option<(f32, f32, f32, f32)> {
+    let drawn = tree.root().abs_layer_bounding_box().transform(base)?;
+    let left = drawn.left().min(0.0);
+    let top = drawn.top().min(0.0);
+    let right = drawn.right().max(size.0);
+    let bottom = drawn.bottom().max(size.1);
+    let outside = left < -1.0 || top < -1.0 || right > size.0 + 1.0 || bottom > size.1 + 1.0;
+    let finite = [left, top, right, bottom].iter().all(|v| v.is_finite());
+    (outside && finite).then_some((left, top, right - left, bottom - top))
 }
 
 /// Whether `text` puts a filter on anything: a `filter` attribute or style
@@ -712,6 +746,22 @@ mod tests {
         assert!(off.has_effects && !off.effects);
         assert!(off.tree.filters().is_empty());
         assert!(!load_text(SQUARE).unwrap().has_effects);
+    }
+
+    #[test]
+    fn finds_drawings_outside_the_page() {
+        assert_eq!(load_text(SQUARE).unwrap().bounds, None);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30">
+            <rect width="40" height="30"/><rect x="-20" y="10" width="10" height="50"/>
+        </svg>"#;
+        let (x, y, w, h) = load_text(svg).unwrap().bounds.unwrap();
+        assert!(approx(x, -20.0) && approx(y, 0.0) && approx(w, 60.0) && approx(h, 60.0), "{x} {y} {w} {h}");
+        // With a viewBox, the bounds are in picture coordinates, not the viewBox's.
+        let scaled = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30" viewBox="0 0 4 3">
+            <rect x="4" width="1" height="3"/>
+        </svg>"#;
+        let (x, _, w, _) = load_text(scaled).unwrap().bounds.unwrap();
+        assert!(approx(x, 0.0) && approx(w, 50.0), "{x} {w}");
     }
 
     #[test]
