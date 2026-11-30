@@ -9,6 +9,17 @@
 ; - the file types show the file icon (resource 2 in the exe), not the app icon
 ; - the app is listed in "Open with" through OpenWithProgids
 ; - Explorer is told the file types changed after install and uninstall
+; - a first install has one page with an Install button and Options (folder,
+;   desktop shortcut), then a progress window that closes by itself, then a
+;   Finish page that can open the app; the stock Welcome, reinstall, folder,
+;   Start menu and Finish pages are gone
+; - an update shows no pages: it goes into the folder of the install before
+;   it, over the old files, without running the old uninstaller, and opens
+;   the app (silent and passive installs open it only with /R)
+; - the desktop shortcut is never made by an update, and the Start menu
+;   shortcut sits at the top level, not in a one-item folder
+; - a plain message when the app is open, sharp text on scaled screens, and
+;   no "Nullsoft Install System" branding text
 ; Keep it in step with the cargo-packager version in .github/workflows/release.yml.
 ; Set the compression algorithm.
 !if "{{compression}}" == ""
@@ -24,10 +35,6 @@ Unicode true
 !include x64.nsh
 !include WordFunc.nsh
 !include "FileAssociation.nsh"
-!include "StrFunc.nsh"
-!include "StrFunc.nsh"
-${StrCase}
-${StrLoc}
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
@@ -54,8 +61,18 @@ ${StrLoc}
 !define ESTIMATEDSIZE "{{estimated_size}}"
 
 Name "${PRODUCTNAME}"
-BrandingText "${COPYRIGHT}"
+; PeregrineView: an empty BrandingText shows "Nullsoft Install System".
+!if "${COPYRIGHT}" == ""
+  BrandingText "${PRODUCTNAME} ${VERSION}"
+!else
+  BrandingText "${COPYRIGHT}"
+!endif
 OutFile "${OUTFILE}"
+; PeregrineView: sharp text on scaled screens, and the progress window shows
+; no details and moves on by itself (it stays open on an error).
+ManifestDPIAware true
+ShowInstDetails nevershow
+AutoCloseWindow true
 
 VIProductVersion "${VERSIONWITHBUILD}"
 VIAddVersionKey "ProductName" "${PRODUCTNAME}"
@@ -121,216 +138,25 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "Installer Language"
 
 ; Installer pages, must be ordered as they appear
-; 1. Welcome Page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_WELCOME
+; PeregrineView: the stock Welcome, reinstall, folder, Start menu and Finish
+; pages are replaced by PageInstall and PageFinish (below .onInit), which an
+; update skips: it goes into the same folder as before (see
+; RestorePreviousInstallLocation), and the app opens when done (.onInstSuccess).
 
-; 2. License Page (if defined)
-!if "${LICENSE}" != ""
-  !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-  !insertmacro MUI_PAGE_LICENSE "${LICENSE}"
-!endif
-
-; 3. Install mode (if it is set to `both`)
+; 1. Install mode (if it is set to `both`)
 !if "${INSTALLMODE}" == "both"
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
+; 2. Install button, with the folder and desktop shortcut under Options
+Page custom PageInstall PageInstallLeave
 
-; 4. Custom page to ask user if he wants to reinstall/uninstall
-;    only if a previous installtion was detected
-Var ReinstallPageCheck
-Page custom PageReinstall PageLeaveReinstall
-Function PageReinstall
-  ; Uninstall previous WiX installation if exists.
-  ;
-  ; A WiX installer stores the isntallation info in registry
-  ; using a UUID and so we have to loop through all keys under
-  ; `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`
-  ; and check if `DisplayName` and `Publisher` keys match ${PRODUCTNAME} and ${MANUFACTURER}
-  ;
-  ; This has a potentional issue that there maybe another installation that matches
-  ; our ${PRODUCTNAME} and ${MANUFACTURER} but wasn't installed by our WiX installer,
-  ; however, this should be fine since the user will have to confirm the uninstallation
-  ; and they can chose to abort it if doesn't make sense.
-  StrCpy $0 0
-  wix_loop:
-    EnumRegKey $1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" $0
-    StrCmp $1 "" wix_done ; Exit loop if there is no more keys to loop on
-    IntOp $0 $0 + 1
-    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "DisplayName"
-    ReadRegStr $R1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "Publisher"
-    StrCmp "$R0$R1" "${PRODUCTNAME}${MANUFACTURER}" 0 wix_loop
-    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "UninstallString"
-    ${StrCase} $R1 $R0 "L"
-    ${StrLoc} $R0 $R1 "msiexec" ">"
-    StrCmp $R0 0 0 wix_done
-    StrCpy $R7 "wix"
-    StrCpy $R6 "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1"
-    Goto compare_version
-  wix_done:
-
-  ; Check if there is an existing installation, if not, abort the reinstall page
-  ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
-  ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-  ${IfThen} "$R0$R1" == "" ${|} Abort ${|}
-
-  ; Compare this installar version with the existing installation
-  ; and modify the messages presented to the user accordingly
-  compare_version:
-  StrCpy $R4 "$(older)"
-  ${If} $R7 == "wix"
-    ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
-  ${Else}
-    ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
-  ${EndIf}
-  ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
-
-  nsis_tauri_utils::SemverCompare "${VERSION}" $R0
-  Pop $R0
-  ; Reinstalling the same version
-  ${If} $R0 == 0
-    StrCpy $R1 "$(alreadyInstalledLong)"
-    StrCpy $R2 "$(addOrReinstall)"
-    StrCpy $R3 "$(uninstallApp)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
-    StrCpy $R5 "2"
-  ; Upgrading
-  ${ElseIf} $R0 == 1
-    StrCpy $R1 "$(olderOrUnknownVersionInstalled)"
-    StrCpy $R2 "$(uninstallBeforeInstalling)"
-    StrCpy $R3 "$(dontUninstall)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
-    StrCpy $R5 "1"
-  ; Downgrading
-  ${ElseIf} $R0 == -1
-    StrCpy $R1 "$(newerVersionInstalled)"
-    StrCpy $R2 "$(uninstallBeforeInstalling)"
-    !if "${ALLOWDOWNGRADES}" == "true"
-      StrCpy $R3 "$(dontUninstall)"
-    !else
-      StrCpy $R3 "$(dontUninstallDowngrade)"
-    !endif
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
-    StrCpy $R5 "1"
-  ${Else}
-    Abort
-  ${EndIf}
-
-  Call SkipIfPassive
-
-  nsDialogs::Create 1018
-  Pop $R4
-  ${IfThen} $(^RTL) == 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
-
-  ${NSD_CreateLabel} 0 0 100% 24u $R1
-  Pop $R1
-
-  ${NSD_CreateRadioButton} 30u 50u -30u 8u $R2
-  Pop $R2
-  ${NSD_OnClick} $R2 PageReinstallUpdateSelection
-
-  ${NSD_CreateRadioButton} 30u 70u -30u 8u $R3
-  Pop $R3
-  ; disable this radio button if downgrading and downgrades are disabled
-  !if "${ALLOWDOWNGRADES}" == "false"
-    ${IfThen} $R0 == -1 ${|} EnableWindow $R3 0 ${|}
-  !endif
-  ${NSD_OnClick} $R3 PageReinstallUpdateSelection
-
-  ; Check the first radio button if this the first time
-  ; we enter this page or if the second button wasn't
-  ; selected the last time we were on this page
-  ${If} $ReinstallPageCheck != 2
-    SendMessage $R2 ${BM_SETCHECK} ${BST_CHECKED} 0
-  ${Else}
-    SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
-  ${EndIf}
-
-  ${NSD_SetFocus} $R2
-  nsDialogs::Show
-FunctionEnd
-Function PageReinstallUpdateSelection
-  ${NSD_GetState} $R2 $R1
-  ${If} $R1 == ${BST_CHECKED}
-    StrCpy $ReinstallPageCheck 1
-  ${Else}
-    StrCpy $ReinstallPageCheck 2
-  ${EndIf}
-FunctionEnd
-Function PageLeaveReinstall
-  ${NSD_GetState} $R2 $R1
-
-  ; $R5 holds whether we are reinstalling the same version or not
-  ; $R5 == "1" -> different versions
-  ; $R5 == "2" -> same version
-  ;
-  ; $R1 holds the radio buttons state. its meaning is dependant on the context
-  StrCmp $R5 "1" 0 +2 ; Existing install is not the same version?
-    StrCmp $R1 "1" reinst_uninstall reinst_done ; $R1 == "1", then user chose to uninstall existing version, otherwise skip uninstalling
-  StrCmp $R1 "1" reinst_done ; Same version? skip uninstalling
-
-  reinst_uninstall:
-    HideWindow
-    ClearErrors
-
-    ${If} $R7 == "wix"
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ExecWait '$R1' $0
-    ${Else}
-      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ExecWait '$R1 /P _?=$4' $0
-    ${EndIf}
-
-    BringToFront
-
-    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
-
-    ${If} $0 <> 0
-    ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ${If} $0 = 1 ; User aborted uninstaller?
-        StrCmp $R5 "2" 0 +2 ; Is the existing install the same version?
-          Quit ; ...yes, already installed, we are done
-        Abort
-      ${EndIf}
-      MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
-      Abort
-    ${Else}
-      StrCpy $0 $R1 1
-      ${IfThen} $0 == '"' ${|} StrCpy $R1 $R1 -1 1 ${|} ; Strip quotes from UninstallString
-      Delete $R1
-      RMDir $INSTDIR
-    ${EndIf}
-  reinst_done:
-FunctionEnd
-
-; 5. Choose install directoy page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_DIRECTORY
-
-; 6. Start menu shortcut page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-Var AppStartMenuFolder
-!insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
-
-; 7. Installation page
+; 3. Installation page
 !insertmacro MUI_PAGE_INSTFILES
 
-; 8. Finish page
-;
-; Don't auto jump to finish page after installation page,
-; because the installation page has useful info that can be used debug any issues with the installer.
-!define MUI_FINISHPAGE_NOAUTOCLOSE
-; Use show readme button in the finish page as a button create a desktop shortcut
-!define MUI_FINISHPAGE_SHOWREADME
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
-!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
-; Show run app after installation.
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${MAINBINARYNAME}.exe"
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_FINISH
+; 4. Finish page, with "Open PeregrineView"
+Page custom PageFinish PageFinishLeave
 
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
@@ -388,6 +214,10 @@ FunctionEnd
 !macroend
 
 Var PassiveMode
+; PeregrineView: 1 when an earlier install is there, so this is an update.
+Var Updating
+; PeregrineView: 1 to make a desktop shortcut.
+Var DesktopShortcut
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   IfErrors +2 0
@@ -398,6 +228,14 @@ Function .onInit
   !endif
 
   !insertmacro SetContext
+
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${If} $0 != ""
+    StrCpy $Updating 1
+  ${Else}
+    ; A first install makes a desktop shortcut unless it is unticked.
+    StrCpy $DesktopShortcut 1
+  ${EndIf}
 
   ${If} $INSTDIR == ""
     ; Set default install location
@@ -426,25 +264,132 @@ Function .onInit
   !endif
 FunctionEnd
 
+; PeregrineView: the first page of a first install. Most people just click
+; Install; Options shows the folder and the desktop shortcut tick.
+Var InstallOptionsLink
+Var InstallDirLabel
+Var InstallDirText
+Var InstallDirBrowse
+Var DesktopCheck
+Function PageInstall
+  ${If} $Updating == 1
+  ${OrIf} $PassiveMode == 1
+    Abort
+  ${EndIf}
 
-Section EarlyChecks
-  ; Abort silent installer if downgrades is disabled
-  !if "${ALLOWDOWNGRADES}" == "false"
-  IfSilent 0 silent_downgrades_done
-    ; If downgrading
-    ${If} $R0 == -1
-      System::Call 'kernel32::AttachConsole(i -1)i.r0'
-      ${If} $0 != 0
-        System::Call 'kernel32::GetStdHandle(i -11)i.r0'
-        System::call 'kernel32::SetConsoleTextAttribute(i r0, i 0x0004)' ; set red color
-        FileWrite $0 "$(silentDowngrades)"
+  !insertmacro MUI_HEADER_TEXT "${PRODUCTNAME} ${VERSION}" "${SHORTDESCRIPTION}"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateLabel} 0 0 100% 24u "Click Install to install ${PRODUCTNAME} for your account. It needs no admin rights, and opens .svg and .svgz files."
+  Pop $0
+
+  ${NSD_CreateLink} 0 34u 100u 10u "Options"
+  Pop $InstallOptionsLink
+  ${NSD_OnClick} $InstallOptionsLink PageInstallShowOptions
+
+  ${NSD_CreateLabel} 0 34u 100% 10u "Install folder:"
+  Pop $InstallDirLabel
+  ${NSD_CreateDirRequest} 0 46u -60u 13u "$INSTDIR"
+  Pop $InstallDirText
+  ${NSD_CreateBrowseButton} -55u 45u 55u 15u "Browse..."
+  Pop $InstallDirBrowse
+  ${NSD_OnClick} $InstallDirBrowse PageInstallBrowse
+  ${NSD_CreateCheckbox} 0 68u 100% 10u "Create a desktop shortcut"
+  Pop $DesktopCheck
+  ${IfThen} $DesktopShortcut == 1 ${|} ${NSD_Check} $DesktopCheck ${|}
+
+  ShowWindow $InstallDirLabel ${SW_HIDE}
+  ShowWindow $InstallDirText ${SW_HIDE}
+  ShowWindow $InstallDirBrowse ${SW_HIDE}
+  ShowWindow $DesktopCheck ${SW_HIDE}
+
+  nsDialogs::Show
+FunctionEnd
+
+Function PageInstallShowOptions
+  Pop $0 ; the link
+  ShowWindow $InstallOptionsLink ${SW_HIDE}
+  ShowWindow $InstallDirLabel ${SW_SHOW}
+  ShowWindow $InstallDirText ${SW_SHOW}
+  ShowWindow $InstallDirBrowse ${SW_SHOW}
+  ShowWindow $DesktopCheck ${SW_SHOW}
+  ${NSD_SetFocus} $InstallDirText
+FunctionEnd
+
+Function PageInstallBrowse
+  Pop $0 ; the button
+  ${NSD_GetText} $InstallDirText $0
+  nsDialogs::SelectFolderDialog "Choose the folder to install ${PRODUCTNAME} in." "$0"
+  Pop $0
+  ${If} $0 != error
+    ; Like NSIS's own folder page: install into a PeregrineView folder inside
+    ; the one picked, so uninstalling never leaves files loose in it.
+    ${GetFileName} $0 $1
+    ${If} $1 != "${PRODUCTNAME}"
+      StrCpy $1 $0 1 -1
+      ${If} $1 == "\"
+        StrCpy $0 "$0${PRODUCTNAME}"
+      ${Else}
+        StrCpy $0 "$0\${PRODUCTNAME}"
       ${EndIf}
-      Abort
     ${EndIf}
-  silent_downgrades_done:
-  !endif
+    ${NSD_SetText} $InstallDirText $0
+  ${EndIf}
+FunctionEnd
 
-SectionEnd
+Function PageInstallLeave
+  ${NSD_GetText} $InstallDirText $0
+  ; A full path: on a drive (C:\...) or a network share (\\server\...).
+  StrCpy $1 $0 2 1
+  StrCpy $2 $0 2
+  ${If} $1 != ":\"
+  ${AndIf} $2 != "\\"
+    MessageBox MB_ICONEXCLAMATION "Choose a full folder path, such as $LOCALAPPDATA\${PRODUCTNAME}."
+    Abort
+  ${EndIf}
+  StrCpy $INSTDIR $0
+  ${NSD_GetState} $DesktopCheck $DesktopShortcut
+FunctionEnd
+
+; PeregrineView: the last page of a first install. An update skips it and
+; opens the app from .onInstSuccess.
+Var OpenCheck
+Function PageFinish
+  ${If} $Updating == 1
+  ${OrIf} $PassiveMode == 1
+    Abort
+  ${EndIf}
+
+  !insertmacro MUI_HEADER_TEXT "Installed" "${PRODUCTNAME} ${VERSION} is ready to use."
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateLabel} 0 0 100% 24u "Open it from the Start menu, or open any .svg file with it."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 34u 100% 10u "Open ${PRODUCTNAME}"
+  Pop $OpenCheck
+  ${NSD_Check} $OpenCheck
+
+  GetDlgItem $0 $HWNDPARENT 1
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:&Finish"
+
+  nsDialogs::Show
+FunctionEnd
+
+Function PageFinishLeave
+  ${NSD_GetState} $OpenCheck $0
+  ${If} $0 == ${BST_CHECKED}
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
+  ${EndIf}
+FunctionEnd
+
 
 {{#if preinstall_section}}
 {{unescape_newlines preinstall_section}}
@@ -455,7 +400,8 @@ SectionEnd
   Pop $R0
   ${If} $R0 = 0
       IfSilent kill 0
-      ${IfThen} $PassiveMode != 1 ${|} MessageBox MB_OKCANCEL "$(appRunningOkKill)" IDOK kill IDCANCEL cancel ${|}
+      ; PeregrineView: in plain words, instead of "is running! Click OK to kill it".
+      ${IfThen} $PassiveMode != 1 ${|} MessageBox MB_OKCANCEL|MB_ICONINFORMATION "${PRODUCTNAME} is open. Click OK to close it and continue." IDOK kill IDCANCEL cancel ${|}
       kill:
         nsis_tauri_utils::KillProcess "${MAINBINARYNAME}.exe"
         Pop $R0
@@ -558,38 +504,32 @@ Section Install
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "${ESTIMATEDSIZE}"
 
-  ; Create start menu shortcut (GUI)
-  !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
+  ; PeregrineView: the Start menu shortcut is made every time, and the desktop
+  ; one on a first install only (if ticked), so one the user deleted stays
+  ; deleted. `/NS` skips both.
+  ${GetOptions} $CMDLINE "/NS" $R0
+  IfErrors 0 shortcuts_done
+    ; 1.1.0 and earlier put the shortcut in a folder of its own.
+    Delete "$SMPROGRAMS\${PRODUCTNAME}\${PRODUCTNAME}.lnk"
+    RMDir "$SMPROGRAMS\${PRODUCTNAME}"
     Call CreateStartMenuShortcut
-  !insertmacro MUI_STARTMENU_WRITE_END
-
-  ; Create shortcuts for silent and passive installers, which
-  ; can be disabled by passing `/NS` flag
-  ; GUI installer has buttons for users to control creating them
-  IfSilent check_ns_flag 0
-  ${IfThen} $PassiveMode == 1 ${|} Goto check_ns_flag ${|}
-  Goto shortcuts_done
-  check_ns_flag:
-    ${GetOptions} $CMDLINE "/NS" $R0
-    IfErrors 0 shortcuts_done
-      Call CreateDesktopShortcut
-      Call CreateStartMenuShortcut
+    ${IfThen} $DesktopShortcut == 1 ${|} Call CreateDesktopShortcut ${|}
   shortcuts_done:
-
-  ; Auto close this page for passive mode
-  ${IfThen} $PassiveMode == 1 ${|} SetAutoClose true ${|}
 SectionEnd
 
 Function .onInstSuccess
-  ; Check for `/R` flag only in silent and passive installers because
-  ; GUI installer has a toggle for the user to (re)start the app
+  ; PeregrineView: an update ends with the app open; a first install asks on
+  ; the Finish page. Silent and passive installs, as package managers run
+  ; them, open it only with `/R`.
   IfSilent check_r_flag 0
   ${IfThen} $PassiveMode == 1 ${|} Goto check_r_flag ${|}
+  ${IfThen} $Updating == 1 ${|} Goto run ${|}
   Goto run_done
   check_r_flag:
     ${GetOptions} $CMDLINE "/R" $R0
     IfErrors run_done 0
-      Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
+  run:
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
   run_done:
 FunctionEnd
 
@@ -662,9 +602,10 @@ Section Uninstall
   RMDir "$INSTDIR"
 
   ; Remove start menu shortcut
-  !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
-  Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-  RMDir "$SMPROGRAMS\$AppStartMenuFolder"
+  ; PeregrineView: it has no folder now; also remove the one 1.1.0 and earlier made.
+  Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCTNAME}\${PRODUCTNAME}.lnk"
+  RMDir "$SMPROGRAMS\${PRODUCTNAME}"
 
   ; Remove desktop shortcuts
   Delete "$DESKTOP\${PRODUCTNAME}.lnk"
@@ -701,15 +642,24 @@ Section Uninstall
     SetAutoClose true
 SectionEnd
 
+; PeregrineView: with no folder page, an update always goes into the folder of
+; the install before it. The uninstall entry's quoted InstallLocation is the
+; fallback when the saved folder is missing.
 Function RestorePreviousInstallLocation
   ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-  StrCmp $4 "" +2 0
-    StrCpy $INSTDIR $4
+  ${If} $4 == ""
+    ReadRegStr $4 SHCTX "${UNINSTKEY}" "InstallLocation"
+    StrCpy $5 $4 1
+    ${IfThen} $5 == '"' ${|} StrCpy $4 $4 -1 1 ${|}
+  ${EndIf}
+  ${IfThen} $4 != "" ${|} StrCpy $INSTDIR $4 ${|}
 FunctionEnd
 
-Function SkipIfPassive
-  ${IfThen} $PassiveMode == 1  ${|} Abort ${|}
-FunctionEnd
+!if "${INSTALLMODE}" == "both"
+  Function SkipIfPassive
+    ${IfThen} $PassiveMode == 1  ${|} Abort ${|}
+  FunctionEnd
+!endif
 
 Function CreateDesktopShortcut
   CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -717,7 +667,6 @@ Function CreateDesktopShortcut
 FunctionEnd
 
 Function CreateStartMenuShortcut
-  CreateDirectory "$SMPROGRAMS\$AppStartMenuFolder"
-  CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-  ApplicationID::Set "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "${IDENTIFIER}"
+  CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ApplicationID::Set "$SMPROGRAMS\${PRODUCTNAME}.lnk" "${IDENTIFIER}"
 FunctionEnd

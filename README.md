@@ -36,7 +36,7 @@ Download the latest version from the [Releases page](https://github.com/Shehan17
 
 | File | What it is |
 | --- | --- |
-| `peregrineview_<version>_x64-setup.exe` | Installer. Installs for the current user (no admin prompt) and registers `.svg` and `.svgz`. |
+| `peregrineview_<version>_x64-setup.exe` | Installer. Click Install (Options lets you pick the folder and the desktop shortcut). Installs for the current user (no admin prompt) and registers `.svg` and `.svgz`. A newer version installs over the old one in the same folder, without asking anything. |
 | `peregrineview_<version>_x64-portable.zip` | Just `PeregrineView.exe`. Runs without installing. |
 
 Only Windows is packaged for now. On macOS and Linux, build it from source (see below).

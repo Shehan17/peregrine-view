@@ -18,7 +18,7 @@ The files it makes:
 
 | File | What it is |
 | --- | --- |
-| `peregrineview_<version>_x64-setup.exe` | Installer. Installs for the current user (no admin prompt), registers `.svg` and `.svgz`, and adds PeregrineView to "Open with". |
+| `peregrineview_<version>_x64-setup.exe` | Installer. A first install shows one page with an Install button (Options: folder, desktop shortcut) and a Finish page with "Open PeregrineView". Installs for the current user (no admin prompt), registers `.svg` and `.svgz`, and adds PeregrineView to "Open with". An update shows no pages: it goes into the folder of the install before it and opens the app. `/S` installs silently without opening the app (`/R` opens it, `/NS` skips the shortcuts). |
 | `peregrineview_<version>_x64-portable.zip` | Just `PeregrineView.exe`. Runs without installing and changes nothing on the PC. |
 
 ## Steps
@@ -58,7 +58,7 @@ git push
 cargo packager --release
 ```
 
-This writes the installer to `dist/`. Install it, open an `.svg` with it, then uninstall it from Windows Settings → Apps. The uninstaller removes everything it added. The first run needs `cargo install cargo-packager --version 0.11.8 --locked`.
+This writes the installer to `dist/`. Install it, open an `.svg` with it, run the installer again to check an update (same folder, no new desktop shortcut), then uninstall it from Windows Settings → Apps. The uninstaller removes everything it added. The first run needs `cargo install cargo-packager --version 0.11.8 --locked`.
 
 ### 5. Tag and push
 
