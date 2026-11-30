@@ -1064,6 +1064,10 @@ fn draw_empty(
     let x = button.x as f32 + (button.w as f32 - text.measure(label, size)) / 2.0;
     let y = button.y as f32 + (button.h as f32 - line_height) / 2.0 + ascent;
     text.draw(&mut pixmap, label, size, x.round(), y.round(), palette.accent_text);
+
+    // The only place in the app that shows which version this is.
+    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+    centered(&mut pixmap, version, 11.0 * scale, h - 10.0 * scale, palette.muted);
     Some(pixmap)
 }
 
