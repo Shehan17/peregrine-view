@@ -194,6 +194,7 @@ fn parse(
     let mut options = usvg::Options {
         resources_dir: resources_dir.map(Path::to_path_buf),
         style_sheet: (has_effects && !effects).then(|| NO_EFFECTS_CSS.to_string()),
+        image_href_resolver: usvg::ImageHrefResolver { resolve_data: data_resolver(), ..Default::default() },
         ..usvg::Options::default()
     };
     // System fonts are slow to load, so only load them when the SVG has text.
@@ -244,6 +245,18 @@ fn uses_filters(text: &str) -> bool {
         let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else { return false };
         let value = value.trim_start().trim_start_matches(['"', '\'']).trim_start();
         !value.is_empty() && !value.starts_with("none")
+    })
+}
+
+/// Reads embedded images the way usvg does, but when the data URL names a
+/// type usvg doesn't know (like `img/png` or `application/octet-stream`),
+/// tells the image by its bytes instead of dropping it, as browsers do.
+fn data_resolver() -> usvg::ImageHrefDataResolverFn<'static> {
+    let resolve = usvg::ImageHrefResolver::default_data_resolver();
+    Box::new(move |mime, data, opts| match mime {
+        "image/jpg" | "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/svg+xml" | "text/plain" => resolve(mime, data, opts),
+        // usvg's text/plain rule checks the bytes for an image, then tries SVG.
+        _ => resolve("text/plain", data, opts),
     })
 }
 
@@ -746,6 +759,20 @@ mod tests {
         assert!(off.has_effects && !off.effects);
         assert!(off.tree.filters().is_empty());
         assert!(!load_text(SQUARE).unwrap().has_effects);
+    }
+
+    #[test]
+    fn embedded_images_with_a_wrong_type_still_show() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        for mime in ["image/png", "img/png", "application/octet-stream"] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">
+                <image width="10" height="10" xlink:href="data:{mime};base64,{PNG}"/></svg>"#
+            );
+            let doc = load_text(&svg).unwrap();
+            // A dropped image leaves nothing in the tree.
+            assert!(doc.tree.root().has_children(), "{mime}");
+        }
     }
 
     #[test]
