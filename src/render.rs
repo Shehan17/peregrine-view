@@ -71,16 +71,34 @@ pub struct Frame {
     pub took: Duration,
 }
 
+/// Which window pixel the color picker asks about, and for which picture and view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickKey {
+    pub doc: u64,
+    pub view: View,
+    pub pixel: (u32, u32),
+}
+
+/// A request for the picture's own color at one window pixel.
+pub struct Pick {
+    pub key: PickKey,
+    pub tree: Arc<usvg::Tree>,
+    /// Maps tree coordinates to picture coordinates.
+    pub base: Transform,
+}
+
 pub struct Renderer {
     jobs: Sender<Job>,
     /// Background work: drawn on its own thread, so it never holds up `jobs`.
     idle_jobs: Sender<Job>,
+    picks: Sender<Pick>,
 }
 
 impl Renderer {
     pub fn spawn(proxy: EventLoopProxy<AppEvent>) -> std::io::Result<Renderer> {
         let (jobs, rx) = mpsc::channel();
         let idle_proxy = proxy.clone();
+        let pick_proxy = proxy.clone();
         std::thread::Builder::new()
             .name("render".into())
             .spawn(move || worker(rx, proxy))?;
@@ -88,7 +106,18 @@ impl Renderer {
         std::thread::Builder::new()
             .name("render-idle".into())
             .spawn(move || worker(idle_rx, idle_proxy))?;
-        Ok(Renderer { jobs, idle_jobs })
+        let (picks, pick_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("pick".into())
+            .spawn(move || pick_worker(pick_rx, pick_proxy))?;
+        Ok(Renderer { jobs, idle_jobs, picks })
+    }
+
+    /// Works out the picture's own color at one pixel, for the color picker.
+    pub fn submit_pick(&self, pick: Pick) {
+        if self.picks.send(pick).is_err() {
+            eprintln!("pick thread has stopped");
+        }
     }
 
     pub fn submit(&self, job: Job) {
@@ -127,6 +156,30 @@ fn worker(rx: Receiver<Job>, proxy: EventLoopProxy<AppEvent>) {
             break; // The event loop has exited.
         }
     }
+}
+
+fn pick_worker(rx: Receiver<Pick>, proxy: EventLoopProxy<AppEvent>) {
+    while let Ok(mut pick) = rx.recv() {
+        // Only the newest matters: the cursor has moved on from the others.
+        while let Ok(newer) = rx.try_recv() {
+            pick = newer;
+        }
+        let rgba = pick_color(&pick);
+        if proxy.send_event(AppEvent::Picked { key: pick.key, rgba }).is_err() {
+            break; // The event loop has exited.
+        }
+    }
+}
+
+/// The picture's color at the pick's window pixel, with nothing behind it,
+/// as premultiplied RGBA. Only the shapes over that pixel are drawn.
+pub fn pick_color(pick: &Pick) -> [u8; 4] {
+    let mut pixel = [0u8; 4];
+    let Some(mut pixmap) = PixmapMut::from_bytes(&mut pixel, 1, 1) else { return [0; 4] };
+    let (x, y) = pick.key.pixel;
+    let transform = pick.key.view.transform().pre_concat(pick.base).post_translate(-(x as f32), -(y as f32));
+    draw_visible(pick.tree.root(), transform, (1.0, 1.0), None, &mut pixmap);
+    pixel
 }
 
 /// Renders `job`, or returns None when there isn't memory for it.
@@ -627,5 +680,26 @@ mod tests {
         let mut dst = vec![0; 8];
         blit_preview(&[1, 2], (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(1.0, 0.0, 0.0), Some(BG));
         assert_eq!(dst, vec![BG; 8]);
+    }
+
+    #[test]
+    fn pick_reads_the_pictures_own_color() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+            <rect width="10" height="10" fill="#FF0000"/>
+            <rect x="10" width="10" height="10" fill="#0000FF" fill-opacity="0.5"/>
+        </svg>"##;
+        let tree = Arc::new(usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap());
+        let pick = |pixel| {
+            let key = PickKey { doc: 1, view: view(2.0, 100.0, 50.0), pixel };
+            pick_color(&Pick { key, tree: tree.clone(), base: Transform::identity() })
+        };
+        // At 2x from (100, 50), the red square covers window pixels 100..120.
+        assert_eq!(pick((105, 55)), [255, 0, 0, 255]);
+        // Half see-through blue, premultiplied.
+        let [r, g, b, a] = pick((130, 60));
+        assert_eq!((r, g), (0, 0));
+        assert!(a.abs_diff(128) <= 1 && b == a, "{b} {a}");
+        // Outside the picture nothing is drawn.
+        assert_eq!(pick((10, 10)), [0, 0, 0, 0]);
     }
 }

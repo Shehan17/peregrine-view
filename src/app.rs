@@ -17,14 +17,15 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::AppEvent;
+use crate::color;
 use crate::icon::IconImages;
 use crate::loader::{self, Document, Source};
 use crate::platform::Editor;
 use crate::platform::trash::{self, TrashError};
-use crate::render::{self, Backdrop, Frame, Job, Renderer};
+use crate::render::{self, Backdrop, Frame, Job, Pick, PickKey, Renderer};
 use crate::text::TextRenderer;
 use crate::settings::{self, Monitor, Settings, WindowPlace};
-use crate::ui::{self, Background, Banner, Button, Canvas, EditScene, Hit, Info, MenuRow, MenuScene, Scene, Theme, Ui};
+use crate::ui::{self, Background, Banner, Button, Canvas, EditScene, Hit, Info, MenuRow, MenuScene, PickerScene, Scene, Theme, Ui};
 use crate::watch::{self, FileWatcher};
 use crate::view::{self, Limits, View};
 
@@ -114,6 +115,20 @@ pub struct App {
     tooltip_at: Option<Instant>,
     /// The button whose tooltip shows.
     tooltip: Option<Button>,
+    /// True while the cursor is over the UI: a button, a panel or the open menu.
+    over_ui: bool,
+    /// True while the cursor is inside the window.
+    cursor_in: bool,
+    /// True while the color picker is on.
+    picker: bool,
+    /// The pixel the pick thread was last asked about.
+    pick_wanted: Option<PickKey>,
+    /// The picture's own color at a pixel, as straight RGBA: the last answer from the pick thread.
+    pick_exact: Option<(PickKey, [u8; 4])>,
+    /// The color on screen under the cursor, read at the last present.
+    pick_screen: Option<u32>,
+    /// Kept open, since on Linux what is put on the clipboard lasts only as long as this.
+    clipboard: Option<arboard::Clipboard>,
     cursor_icon: CursorIcon,
     /// True from opening a file until its load finishes.
     loading: bool,
@@ -222,6 +237,13 @@ impl App {
             file_hovering: false,
             tooltip_at: None,
             tooltip: None,
+            over_ui: false,
+            cursor_in: false,
+            picker: false,
+            pick_wanted: None,
+            pick_exact: None,
+            pick_screen: None,
+            clipboard: None,
             cursor_icon: CursorIcon::Default,
             loading: false,
             dialog_open: false,
@@ -652,6 +674,97 @@ impl App {
         self.request_redraw();
     }
 
+    /// Shows that something worked, like "Copied #3A7D44".
+    fn show_notice(&mut self, message: String) {
+        self.banner = Some(Banner::notice(message));
+        self.request_redraw();
+    }
+
+    /// The clipboard, opened the first time it is needed.
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            match arboard::Clipboard::new() {
+                Ok(clipboard) => self.clipboard = Some(clipboard),
+                Err(e) => eprintln!("clipboard: {e}"),
+            }
+        }
+        self.clipboard.as_mut()
+    }
+
+    fn toggle_picker(&mut self) {
+        self.picker = !self.picker && self.doc.is_some();
+        self.pick_wanted = None;
+        self.pick_exact = None;
+        self.pick_screen = None;
+        self.update_hover();
+        self.request_pick();
+        self.request_redraw();
+    }
+
+    /// Whether the color picker reads the color under the cursor now: it is
+    /// on, and the cursor rests over the picture, not the UI.
+    fn picking(&self) -> bool {
+        self.picker && self.doc.is_some() && self.cursor_in && !self.over_ui && self.drag_from.is_none()
+    }
+
+    /// The window pixel under the cursor.
+    fn cursor_pixel(&self) -> Option<(u32, u32)> {
+        let (x, y) = self.cursor;
+        let inside = x >= 0.0 && y >= 0.0 && x < self.viewport.width as f32 && y < self.viewport.height as f32;
+        inside.then_some((x as u32, y as u32))
+    }
+
+    /// What the pick thread is asked for the pixel under the cursor.
+    fn pick_here(&self) -> Option<Pick> {
+        let (doc, pixel) = (self.doc.as_ref()?, self.cursor_pixel()?);
+        let key = PickKey { doc: self.doc_id, view: self.view, pixel };
+        Some(Pick { key, tree: doc.tree.clone(), base: doc.base })
+    }
+
+    /// Asks the pick thread for the picture's own color under the cursor,
+    /// unless it was asked already.
+    fn request_pick(&mut self) {
+        if !self.picking() {
+            return;
+        }
+        let Some(pick) = self.pick_here() else { return };
+        if self.pick_wanted != Some(pick.key) {
+            self.pick_wanted = Some(pick.key);
+            self.renderer.submit_pick(pick);
+        }
+    }
+
+    fn on_picked(&mut self, key: PickKey, rgba: [u8; 4]) {
+        if self.pick_wanted == Some(key) {
+            self.pick_exact = Some((key, color::unpremultiply(rgba)));
+            self.request_redraw();
+        }
+    }
+
+    /// Puts the picture's own color under the cursor on the clipboard.
+    fn copy_color(&mut self) {
+        let Some(pick) = self.pick_here() else { return };
+        let rgba = match self.pick_exact {
+            Some((key, rgba)) if key == pick.key => rgba,
+            // Not worked out yet: the click came before the pick thread's answer.
+            _ => color::unpremultiply(render::pick_color(&pick)),
+        };
+        if rgba[3] == 0 {
+            self.show_notice("Nothing is drawn here, so no color was copied.".into());
+            return;
+        }
+        let hex = color::clipboard_text(rgba);
+        let copied = self.clipboard().map(|clipboard| clipboard.set_text(hex.clone()));
+        match copied {
+            Some(Ok(())) => self.show_notice(format!("Copied {hex}")),
+            Some(Err(e)) => {
+                eprintln!("clipboard: {e}");
+                self.show_error("The color couldn't be copied.".into());
+            }
+            None => self.show_error("The color couldn't be copied.".into()),
+        }
+    }
+
     fn backdrop(&self) -> Backdrop {
         // The empty screen keeps the theme's color, so its text stays readable.
         let canvas = if self.doc.is_some() { self.canvas } else { Canvas::Theme };
@@ -765,6 +878,12 @@ impl App {
             pressed: self.pressed,
             file_hovering: self.file_hovering,
             tooltip: self.tooltip.filter(|&b| self.hovered == Some(b) && !self.menu_open),
+            picker_on: self.picker,
+            picker: self.picking().then(|| PickerScene {
+                cursor: self.cursor,
+                exact: self.pick_exact.filter(|(key, _)| key.doc == self.doc_id).map(|(_, rgba)| rgba),
+                screen: self.pick_screen,
+            }),
         }
     }
 
@@ -783,6 +902,7 @@ impl App {
             Button::Background => self.cycle_background(),
             Button::Canvas => self.cycle_canvas(),
             Button::Effects => self.toggle_effects(),
+            Button::Picker => self.toggle_picker(),
             Button::Delete => self.ask_delete(),
         }
     }
@@ -815,10 +935,13 @@ impl App {
             self.menu_highlight = Some(row);
             self.request_redraw();
         }
+        self.over_ui = hit.is_some();
         let icon = if self.drag_from.is_some() {
             CursorIcon::Grabbing
         } else if hovered.is_some() || matches!(hit, Some(Hit::MenuItem(_))) {
             CursorIcon::Pointer
+        } else if self.picking() {
+            CursorIcon::Crosshair
         } else {
             CursorIcon::Default
         };
@@ -1177,6 +1300,7 @@ impl App {
         let has_frame = self.frame.as_ref().is_some_and(|f| f.doc == self.doc_id);
         let delay = if has_frame { SETTLE_DELAY } else { Duration::ZERO };
         self.settle_at = Some(Instant::now() + delay);
+        self.request_pick();
         self.request_redraw();
     }
 
@@ -1342,6 +1466,11 @@ impl App {
             return;
         }
         match (button, state) {
+            // With the picker on, a click on the picture copies its color.
+            (MouseButton::Left, ElementState::Pressed) if self.picker && self.doc.is_some() => {
+                self.copy_color();
+                return;
+            }
             (MouseButton::Left, ElementState::Pressed) => {
                 let now = Instant::now();
                 let is_double = self.last_click.is_some_and(|(time, pos)| {
@@ -1369,11 +1498,17 @@ impl App {
 
     fn on_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         self.cursor = (position.x as f32, position.y as f32);
+        self.cursor_in = true;
         if let Some(from) = self.drag_from {
             self.drag_from = Some(self.cursor);
             self.pan(self.cursor.0 - from.0, self.cursor.1 - from.1);
         }
         self.update_hover();
+        if self.picker {
+            // The picker's label follows the cursor.
+            self.request_pick();
+            self.request_redraw();
+        }
     }
 
     fn on_key(&mut self, event: &KeyEvent) {
@@ -1450,6 +1585,7 @@ impl App {
                 "b" | "B" => self.cycle_background(),
                 "r" | "R" => self.reload(),
                 "x" | "X" if !event.repeat => self.toggle_effects(),
+                "i" | "I" if !event.repeat => self.toggle_picker(),
                 "e" | "E" if !event.repeat && m.shift_key() => self.toggle_menu(),
                 "e" | "E" if !event.repeat => self.edit(),
                 _ => {}
@@ -1462,6 +1598,7 @@ impl App {
             Key::Named(NamedKey::PageDown | NamedKey::Space) => self.go(true),
             Key::Named(NamedKey::PageUp | NamedKey::Backspace) => self.go(false),
             Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
+            Key::Named(NamedKey::Escape) if self.picker => self.toggle_picker(),
             Key::Named(NamedKey::Escape) => self.leave_fullscreen(),
             Key::Named(NamedKey::Delete) if !event.repeat => self.ask_delete(),
             _ => {}
@@ -1547,7 +1684,8 @@ impl App {
 
     fn redraw(&mut self) {
         let target = self.target();
-        let scene = self.scene();
+        let mut scene = self.scene();
+        let pick_pixel = if scene.picker.is_some() { self.cursor_pixel() } else { None };
         // Rough pictures for where the frame doesn't reach: the whole drawing,
         // then the sharper fit view over it.
         let rough = [&self.whole, &self.overview].map(|r| r.as_ref().filter(|r| self.can_fill_with(r, target.backdrop)));
@@ -1598,10 +1736,16 @@ impl App {
                 false
             }
         };
+        // The picker's screen color: the picture as shown, before the UI goes over it.
+        let screen = pick_pixel.and_then(|(x, y)| buffer.get(y as usize * size.0 as usize + x as usize).copied());
+        self.pick_screen = screen;
+        if let Some(picker) = &mut scene.picker {
+            picker.screen = screen;
+        }
         if let Some(text) = &self.text {
             self.ui.draw(text, &scene, &mut buffer);
             if let Some(banner) = &mut self.banner {
-                banner.draw(text, &mut buffer, size, scene.scale);
+                banner.draw(text, &mut buffer, size, scene.scale, scene.theme);
             }
         }
         gfx.window.pre_present_notify();
@@ -1793,6 +1937,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Trashed { path, result } => self.on_trashed(path, result),
             AppEvent::Rendered(frame) => self.on_rendered(frame),
             AppEvent::RenderFailed { generation } => self.on_render_failed(generation),
+            AppEvent::Picked { key, rgba } => self.on_picked(key, rgba),
             AppEvent::FolderChecked { path, others } => {
                 if self.nav_path.as_ref() == Some(&path) && others != self.nav_others {
                     self.nav_others = others;
@@ -1900,6 +2045,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::ThemeChanged(theme) => self.set_theme(theme),
             WindowEvent::CursorLeft { .. } => {
                 self.hovered = None;
+                self.cursor_in = false;
                 self.hide_tooltip();
                 self.request_redraw();
             }

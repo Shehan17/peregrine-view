@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod color;
 mod icon;
 mod loader;
 mod nav;
@@ -32,6 +33,8 @@ pub enum AppEvent {
     Rendered(render::Frame),
     /// There wasn't memory to draw render job `generation`.
     RenderFailed { generation: u64 },
+    /// The picture's own color at the color picker's pixel, as premultiplied RGBA.
+    Picked { key: render::PickKey, rgba: [u8; 4] },
     /// Whether the folder of `path` has SVGs other than it, for Next and Previous.
     FolderChecked { path: PathBuf, others: bool },
     /// An SVG other than the open file was added to, removed from or renamed in its folder.

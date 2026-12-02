@@ -7,11 +7,14 @@ use resvg::tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
+use crate::color;
 use crate::render::{Backdrop, Fill};
 use crate::text::TextRenderer;
 
 /// How long an error message stays on screen.
 pub const BANNER_TIME: Duration = Duration::from_secs(6);
+/// How long a notice like "Copied #3A7D44" stays on screen.
+const NOTICE_TIME: Duration = Duration::from_secs(3);
 
 // Sizes below are in logical pixels.
 const EDGE: f32 = 12.0;
@@ -56,6 +59,9 @@ const TOOLTIP_PAD_Y: f32 = 5.0;
 const TOOLTIP_RADIUS: f32 = 6.0;
 /// Space between a button and its tooltip.
 const TOOLTIP_GAP: f32 = 6.0;
+/// How far the color picker's label sits from the cursor.
+const PICKER_OFFSET: f32 = 18.0;
+const PICKER_SWATCH: f32 = 14.0;
 const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +213,8 @@ pub enum Button {
     /// Turns the picture's filters (blur, shadow and the like) on or off.
     /// Only shown for pictures that have them.
     Effects,
+    /// Turns the color picker on or off.
+    Picker,
     /// Moves the open file to the Recycle Bin or Trash.
     Delete,
     /// The round Previous button at the window's left middle.
@@ -263,6 +271,8 @@ const TOOLBAR_ITEMS: &[Item] = &[
     Item::Button(Button::Background),
     Item::Button(Button::Canvas),
     Item::Button(Button::Effects),
+    Item::Separator,
+    Item::Button(Button::Picker),
     Item::Separator,
     Item::Button(Button::Delete),
 ];
@@ -373,6 +383,41 @@ pub struct Scene {
     pub file_hovering: bool,
     /// The button whose tooltip shows: the hovered one, once the cursor has rested on it.
     pub tooltip: Option<Button>,
+    /// True while the color picker is on, which lights its button.
+    pub picker_on: bool,
+    /// The color picker's label, while the cursor is over the picture.
+    pub picker: Option<PickerScene>,
+}
+
+/// The color under the cursor, for the color picker's label.
+pub struct PickerScene {
+    /// The cursor, in window pixels.
+    pub cursor: (f32, f32),
+    /// The picture's own color there, as straight RGBA, once worked out.
+    pub exact: Option<[u8; 4]>,
+    /// The color on screen there, 0x00RRGGBB, mixed with the background.
+    pub screen: Option<u32>,
+}
+
+impl PickerScene {
+    /// The label's lines: a swatch color (straight RGBA) and its text. One
+    /// line when the screen shows the picture's color as it is, and two when
+    /// the background mixes in.
+    pub fn lines(&self) -> Vec<([u8; 4], String)> {
+        let opaque = |rgb: u32| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            [r, g, b, 255]
+        };
+        match (self.exact, self.screen) {
+            (Some(exact), Some(screen)) if color::differ(exact, screen) => vec![
+                (exact, format!("SVG  {}", color::describe(exact))),
+                (opaque(screen), format!("Screen  {}", color::hex(screen))),
+            ],
+            (Some(exact), _) => vec![(exact, color::describe(exact))],
+            (None, Some(screen)) => vec![(opaque(screen), color::hex(screen))],
+            (None, None) => Vec::new(),
+        }
+    }
 }
 
 /// The "Open in <app>" button under the info bar.
@@ -573,6 +618,8 @@ pub fn tooltip_text(button: Button, scene: &Scene) -> String {
         Button::Canvas => "Change the window background (Shift+B)".into(),
         Button::Effects if scene.effects == Some(true) => "Turn effects off (X)".into(),
         Button::Effects => "Turn effects on: blur, shadow (X)".into(),
+        Button::Picker if scene.picker_on => "Stop picking colors (I)".into(),
+        Button::Picker => "Pick a color (I)".into(),
         Button::Delete => format!("Move to the {bin} (Delete)"),
     }
 }
@@ -680,6 +727,7 @@ struct ToolbarKey {
     effects: Option<bool>,
     nav_enabled: bool,
     delete_enabled: bool,
+    picker_on: bool,
     hovered: Option<Button>,
     pressed: Option<Button>,
 }
@@ -703,6 +751,13 @@ struct MenuKey {
     checked: Option<usize>,
     highlighted: Option<usize>,
     size: (i32, i32),
+}
+
+#[derive(PartialEq)]
+struct PickerKey {
+    scale: f32,
+    theme: Theme,
+    lines: Vec<([u8; 4], String)>,
 }
 
 #[derive(PartialEq)]
@@ -749,6 +804,7 @@ pub struct Ui {
     empty: Cached<EmptyKey>,
     sides: [Cached<SideKey>; 2],
     tooltip: Cached<TooltipKey>,
+    picker: Cached<PickerKey>,
 }
 
 impl Ui {
@@ -775,6 +831,7 @@ impl Ui {
                 effects: scene.effects,
                 nav_enabled: scene.nav_enabled,
                 delete_enabled: scene.delete_enabled,
+                picker_on: scene.picker_on,
                 hovered: scene.hovered,
                 pressed: scene.pressed,
             };
@@ -840,6 +897,18 @@ impl Ui {
                 if let Some(pixmap) = pixmap {
                     let (x, y) = tooltip_origin(button, rect, (pixmap.width(), pixmap.height()), scene.window, scale);
                     composite(dst, scene.window, pixmap, x, y);
+                }
+            }
+
+            if let Some(picker) = &scene.picker {
+                let lines = picker.lines();
+                if !lines.is_empty() {
+                    let key = PickerKey { scale, theme: scene.theme, lines: lines.clone() };
+                    let pixmap = self.picker.get(key, || draw_picker(text, palette, &lines, scale));
+                    if let Some(pixmap) = pixmap {
+                        let (x, y) = picker_origin(picker.cursor, (pixmap.width(), pixmap.height()), scene.window, scale);
+                        composite(dst, scene.window, pixmap, x, y);
+                    }
                 }
             }
         } else if scene.show_empty {
@@ -912,8 +981,10 @@ fn draw_toolbar(
     for &(button, rect) in &layout.buttons {
         let rect = rect.offset(-panel.x, -panel.y);
         let enabled = is_enabled(scene, button);
-        if enabled && scene.hovered == Some(button) {
-            let fill = if scene.pressed == Some(button) { palette.pressed } else { palette.hover };
+        // The picker's button stays lit while the picker is on.
+        let on = button == Button::Picker && scene.picker_on;
+        if enabled && (scene.hovered == Some(button) || on) {
+            let fill = if on || scene.pressed == Some(button) { palette.pressed } else { palette.hover };
             fill_rounded(&mut pixmap, rect, BUTTON_RADIUS * scale, fill);
         }
         if button == Button::Zoom {
@@ -1000,6 +1071,63 @@ fn draw_tooltip(text: &TextRenderer, palette: &Palette, label: &str, max_width: 
         pixmap.stroke_path(&path, &paint(palette.border), &stroke, Transform::identity(), None);
     }
     text.draw(&mut pixmap, &label, size, pad_x.round(), (pad_y + ascent).round(), palette.text);
+    Some(pixmap)
+}
+
+/// Where the color picker's label goes: down and right of the cursor, or
+/// on its other side where the window ends.
+fn picker_origin(cursor: (f32, f32), size: (u32, u32), window: (u32, u32), scale: f32) -> (i64, i64) {
+    let offset = PICKER_OFFSET * scale;
+    let place = |at: f32, len: u32, room: u32| {
+        let after = at + offset;
+        let start = if after + len as f32 <= room as f32 { after } else { at - offset - len as f32 };
+        start.max(0.0).round() as i64
+    };
+    (place(cursor.0, size.0, window.0), place(cursor.1, size.1, window.1))
+}
+
+/// The color picker's label: a swatch and a color on each line.
+fn draw_picker(text: &TextRenderer, palette: &Palette, lines: &[([u8; 4], String)], scale: f32) -> Option<Pixmap> {
+    let size = UI_FONT_SIZE * scale;
+    let (pad_x, pad_y) = (TOOLTIP_PAD_X * scale, TOOLTIP_PAD_Y * scale);
+    let swatch = (PICKER_SWATCH * scale).round();
+    let gap = 7.0 * scale;
+    let (ascent, line_height) = text.line_metrics(size);
+    let row = line_height.max(swatch) + 2.0 * scale;
+    let text_w = lines.iter().map(|(_, s)| text.measure(s, size)).fold(0.0, f32::max);
+    let width = (2.0 * pad_x + swatch + gap + text_w).ceil();
+    let height = (2.0 * pad_y + row * lines.len() as f32).ceil();
+    let mut pixmap = Pixmap::new(width as u32, height as u32)?;
+    let [r, g, b, _] = palette.panel;
+    let bounds = Rect { x: 0, y: 0, w: width as i32, h: height as i32 };
+    fill_rounded(&mut pixmap, bounds, TOOLTIP_RADIUS * scale, [r, g, b, 0xFF]);
+    if let Some(path) = rounded_rect(0.5, 0.5, width - 1.0, height - 1.0, TOOLTIP_RADIUS * scale - 0.5) {
+        let stroke = Stroke { width: 1.0, ..Stroke::default() };
+        pixmap.stroke_path(&path, &paint(palette.border), &stroke, Transform::identity(), None);
+    }
+    for (i, (rgba, label)) in lines.iter().enumerate() {
+        let top = pad_y + row * i as f32;
+        let x = pad_x.round();
+        let y = (top + (row - swatch) / 2.0).round();
+        let s = swatch as i32;
+        // A see-through color sits on a small checkerboard, like the picture does.
+        if rgba[3] < 255 {
+            let (half, rest) = (s / 2, s - s / 2);
+            let (light, dark) = palette.checker;
+            let cells = [(0, 0, half, half, light), (half, 0, rest, half, dark), (0, half, half, rest, dark), (half, half, rest, rest, light)];
+            for (dx, dy, w, h, color) in cells {
+                let [_, r, g, b] = color.to_be_bytes();
+                fill_rounded(&mut pixmap, Rect { x: x as i32 + dx, y: y as i32 + dy, w, h }, 0.0, [r, g, b, 0xFF]);
+            }
+        }
+        fill_rounded(&mut pixmap, Rect { x: x as i32, y: y as i32, w: s, h: s }, 0.0, *rgba);
+        if let Some(path) = rounded_rect(x + 0.5, y + 0.5, swatch - 1.0, swatch - 1.0, 0.0) {
+            let stroke = Stroke { width: 1.0, ..Stroke::default() };
+            pixmap.stroke_path(&path, &paint(palette.border), &stroke, Transform::identity(), None);
+        }
+        let baseline = top + (row - line_height) / 2.0 + ascent;
+        text.draw(&mut pixmap, label, size, (pad_x + swatch + gap).round(), baseline.round(), palette.text);
+    }
     Some(pixmap)
 }
 
@@ -1263,6 +1391,12 @@ fn button_icon(button: Button) -> Option<Path> {
             pb.close();
         }),
         Button::Effects => icon(sparkle),
+        // An eyedropper: tube with its tip at the bottom left, collar, and bulb.
+        Button::Picker => icon(|pb| {
+            polyline(pb, &[(13.5, 7.5), (5.0, 16.0), (4.5, 19.5), (8.0, 19.0), (16.5, 10.5)]);
+            polyline(pb, &[(11.5, 5.5), (18.5, 12.5)]);
+            pb.push_circle(17.2, 6.8, 2.6);
+        }),
         // A trash can: lid, handle, body and two ribs.
         Button::Delete => icon(|pb| {
             polyline(pb, &[(4.0, 6.5), (20.0, 6.5)]);
@@ -1359,35 +1493,55 @@ fn draw_icon(pixmap: &mut Pixmap, button: Button, scene: &Scene, rect: Rect, col
     }
 }
 
-/// A short error message at the top of the window.
+/// A short message at the top of the window: an error, or a notice that
+/// something worked, like "Copied #3A7D44".
 pub struct Banner {
     pub message: String,
     pub until: Instant,
-    /// The drawn banner, and the scale and width limit it was drawn for.
-    image: Option<(f32, u32, Pixmap)>,
+    notice: bool,
+    /// The drawn banner, and the scale, width limit and theme it was drawn for.
+    image: Option<(f32, u32, Theme, Pixmap)>,
 }
 
 impl Banner {
+    /// An error, in red.
     pub fn new(message: String) -> Banner {
-        Banner { message, until: Instant::now() + BANNER_TIME, image: None }
+        Banner { message, until: Instant::now() + BANNER_TIME, notice: false, image: None }
+    }
+
+    /// A notice, in the panel colors, shown for less time than an error.
+    pub fn notice(message: String) -> Banner {
+        Banner { message, until: Instant::now() + NOTICE_TIME, notice: true, image: None }
     }
 
     /// Draws the banner centered at the top of `dst`.
-    pub fn draw(&mut self, text: &TextRenderer, dst: &mut [u32], size: (u32, u32), scale: f32) {
+    pub fn draw(&mut self, text: &TextRenderer, dst: &mut [u32], size: (u32, u32), scale: f32, theme: Theme) {
         let max_width = (size.0 as f32 - 2.0 * EDGE * scale).max(1.0) as u32;
-        let cached = matches!(&self.image, Some((s, w, _)) if *s == scale && *w == max_width);
+        let cached = matches!(&self.image, Some((s, w, t, _)) if *s == scale && *w == max_width && *t == theme);
         if !cached {
-            self.image = banner_image(text, &self.message, scale, max_width as f32)
-                .map(|image| (scale, max_width, image));
+            let palette = theme.palette();
+            let [r, g, b, _] = palette.panel;
+            let (fill, ink, border) =
+                if self.notice { ([r, g, b, 0xFF], palette.text, Some(palette.border)) } else { (BANNER_FILL, WHITE, None) };
+            self.image = banner_image(text, &self.message, scale, max_width as f32, fill, ink, border)
+                .map(|image| (scale, max_width, theme, image));
         }
-        let Some((_, _, image)) = &self.image else { return };
+        let Some((_, _, _, image)) = &self.image else { return };
         let x = (size.0 as i64 - i64::from(image.width())) / 2;
         let y = (EDGE * scale) as i64;
         composite(dst, size, image, x, y);
     }
 }
 
-fn banner_image(text: &TextRenderer, message: &str, scale: f32, max_width: f32) -> Option<Pixmap> {
+fn banner_image(
+    text: &TextRenderer,
+    message: &str,
+    scale: f32,
+    max_width: f32,
+    fill: [u8; 4],
+    ink: [u8; 3],
+    border: Option<[u8; 4]>,
+) -> Option<Pixmap> {
     let font_size = BANNER_FONT_SIZE * scale;
     let (pad_x, pad_y) = (BANNER_PAD_X * scale, BANNER_PAD_Y * scale);
     let (ascent, line_height) = text.line_metrics(font_size);
@@ -1397,9 +1551,15 @@ fn banner_image(text: &TextRenderer, message: &str, scale: f32, max_width: f32) 
     let height = (line_height * lines.len() as f32 + 2.0 * pad_y).ceil();
     let mut pixmap = Pixmap::new(width as u32, height as u32)?;
     let bounds = Rect { x: 0, y: 0, w: width as i32, h: height as i32 };
-    fill_rounded(&mut pixmap, bounds, BANNER_RADIUS * scale, BANNER_FILL);
+    fill_rounded(&mut pixmap, bounds, BANNER_RADIUS * scale, fill);
+    if let Some(border) = border
+        && let Some(path) = rounded_rect(0.5, 0.5, width - 1.0, height - 1.0, BANNER_RADIUS * scale - 0.5)
+    {
+        let stroke = Stroke { width: 1.0, ..Stroke::default() };
+        pixmap.stroke_path(&path, &paint(border), &stroke, Transform::identity(), None);
+    }
     for (i, line) in lines.iter().enumerate() {
-        text.draw(&mut pixmap, line, font_size, pad_x, pad_y + ascent + line_height * i as f32, WHITE);
+        text.draw(&mut pixmap, line, font_size, pad_x, pad_y + ascent + line_height * i as f32, ink);
     }
     Some(pixmap)
 }
@@ -1501,6 +1661,8 @@ mod tests {
             pressed: None,
             file_hovering: false,
             tooltip: None,
+            picker_on: false,
+            picker: None,
         }
     }
 
@@ -1522,8 +1684,8 @@ mod tests {
             assert!((left - right).abs() <= 2, "{left} vs {right} at {scale}");
             let bottom = window.1 as i32 - (layout.panel.y + layout.panel.h);
             assert!((bottom as f32 - TOOLBAR_BOTTOM * scale).abs() <= 1.0);
-            assert_eq!(layout.buttons.len(), 10);
-            assert_eq!(layout.separators.len(), 4);
+            assert_eq!(layout.buttons.len(), 11);
+            assert_eq!(layout.separators.len(), 5);
         }
     }
 
@@ -1532,10 +1694,10 @@ mod tests {
         let layout = toolbar_layout((1000, 700), 1.5, false);
         let order: Vec<Button> = layout.buttons.iter().map(|(b, _)| *b).collect();
         use Button::*;
-        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Delete]);
+        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Picker, Delete]);
         let with_effects = toolbar_layout((1000, 700), 1.5, true);
         let order: Vec<Button> = with_effects.buttons.iter().map(|(b, _)| *b).collect();
-        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Delete]);
+        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Picker, Delete]);
         assert!(with_effects.panel.w > layout.panel.w);
         for pair in layout.buttons.windows(2) {
             assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x);
@@ -1768,10 +1930,10 @@ mod tests {
     #[test]
     fn banner_fits_the_window() {
         let text = TextRenderer::new().unwrap();
-        let image = banner_image(&text, "This file isn't an SVG.", 1.0, 1000.0).unwrap();
+        let image = banner_image(&text, "This file isn't an SVG.", 1.0, 1000.0, BANNER_FILL, WHITE, None).unwrap();
         assert!(image.width() > 100 && image.width() < 400);
         // In a narrow window the message wraps onto more lines instead of being cut off.
-        let narrow = banner_image(&text, "This file isn't an SVG.", 1.0, 120.0).unwrap();
+        let narrow = banner_image(&text, "This file isn't an SVG.", 1.0, 120.0, BANNER_FILL, WHITE, None).unwrap();
         assert!(narrow.width() <= 120);
         assert!(narrow.height() > image.height());
     }
@@ -1830,7 +1992,7 @@ mod tests {
     fn every_button_has_a_tooltip_on_screen() {
         use Button::*;
         let mut s = Scene { nav_enabled: true, effects: Some(false), edit: Some(edit()), ..scene(Some(info()), 1.5) };
-        let all = [Open, Edit, EditMenu, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Delete, SidePrevious, SideNext];
+        let all = [Open, Edit, EditMenu, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Picker, Delete, SidePrevious, SideNext];
         for button in all {
             assert!(!tooltip_text(button, &s).is_empty(), "{button:?}");
             let rect = button_rect(&s, button, 1.5).unwrap_or_else(|| panic!("{button:?} has no place"));
@@ -1848,6 +2010,50 @@ mod tests {
         // The toolbar's tooltips go above it.
         let rect = button_rect(&s, Fit, 1.5).unwrap();
         assert!(tooltip_origin(Fit, rect, (120, 30), s.window, 1.5).1 + 30 <= i64::from(rect.y));
+    }
+
+    #[test]
+    fn picker_shows_both_colors_only_when_they_differ() {
+        let picker = |exact, screen| PickerScene { cursor: (10.0, 10.0), exact, screen };
+        let green = [0x3A, 0x7D, 0x44, 0xFF];
+        assert_eq!(picker(Some(green), Some(0x3A7D44)).lines(), vec![(green, "#3A7D44".to_owned())]);
+        let see_through = [0x3A, 0x7D, 0x44, 0x99];
+        let lines = picker(Some(see_through), Some(0x8FB496)).lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].1, "SVG  #3A7D44 · 60%");
+        assert_eq!(lines[1], ([0x8F, 0xB4, 0x96, 0xFF], "Screen  #8FB496".to_owned()));
+        let lines = picker(Some([0; 4]), Some(0xFFFFFF)).lines();
+        assert_eq!(lines[0].1, "SVG  Transparent");
+        // Before the picture's own color is worked out, the screen color shows alone.
+        assert_eq!(picker(None, Some(0x123456)).lines()[0].1, "#123456");
+        assert!(picker(None, None).lines().is_empty());
+    }
+
+    #[test]
+    fn picker_label_stays_in_the_window() {
+        // Down and right of the cursor when there is room.
+        assert_eq!(picker_origin((100.0, 100.0), (80, 40), (1000, 700), 1.0), (118, 118));
+        // On the other side near the right and bottom edges.
+        let (x, y) = picker_origin((990.0, 690.0), (80, 40), (1000, 700), 1.0);
+        assert!(x + 80 <= 990 && y + 40 <= 690, "{x}, {y}");
+        // A window smaller than the label pins it to the top left.
+        assert_eq!(picker_origin((5.0, 5.0), (80, 40), (50, 30), 1.0), (0, 0));
+    }
+
+    #[test]
+    fn picker_and_notice_draw_in_both_themes() {
+        let text = TextRenderer::new().unwrap();
+        for theme in [Theme::Light, Theme::Dark] {
+            let picker = PickerScene { cursor: (500.0, 300.0), exact: Some([255, 0, 0, 128]), screen: Some(0xFF8080) };
+            let s = Scene { theme, picker_on: true, picker: Some(picker), ..scene(Some(info()), 1.25) };
+            let mut dst = vec![0; 1000 * 700];
+            Ui::default().draw(&text, &s, &mut dst);
+            assert!(dst[335 * 1000 + 540] != 0, "the label is drawn near the cursor");
+            let mut banner = Banner::notice("Copied #3A7D44".into());
+            let mut dst = vec![0; 1000 * 700];
+            banner.draw(&text, &mut dst, (1000, 700), 1.0, theme);
+            assert!(dst.iter().any(|&p| p != 0));
+        }
     }
 
     #[test]
