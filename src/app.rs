@@ -1197,10 +1197,13 @@ impl App {
     }
 
     /// Keeps part of the picture in the window, however far it was moved.
+    /// It goes by everything the SVG draws, not just the page, so parts
+    /// drawn outside the page can still be moved into view.
     fn keep_visible(&self, view: View) -> View {
-        let Some(content) = self.content_size() else { return view };
+        let Some(doc) = &self.doc else { return view };
+        let area = doc.bounds.unwrap_or((0.0, 0.0, doc.size.0, doc.size.1));
         let viewport = (self.viewport.width as f32, self.viewport.height as f32);
-        view.keep_visible(content, viewport, (MIN_VISIBLE * self.scale_factor) as f32)
+        view.keep_visible(area, viewport, (MIN_VISIBLE * self.scale_factor) as f32)
     }
 
     /// Applies a zoom or move chosen by the user, which leaves fit mode.
