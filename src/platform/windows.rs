@@ -88,11 +88,13 @@ fn worker(rx: Receiver<Request>, proxy: EventLoopProxy<AppEvent>) {
 }
 
 /// The apps the shell recommends for files ending in `ext`, without this app.
+/// Other copies of it are left out too: the Store copy's id is "PeregrineView",
+/// not a path, and opening the file in another PeregrineView is no use.
 fn list_editors(ext: &str) -> Vec<Editor> {
     let own = std::env::current_exe().ok().map(|exe| exe.to_string_lossy().to_lowercase());
     let mut editors: Vec<Editor> = Vec::new();
     for (editor, _) in handlers(ext) {
-        let is_own = own.as_deref() == Some(editor.id.to_lowercase().as_str());
+        let is_own = own.as_deref() == Some(editor.id.to_lowercase().as_str()) || editor.name == "PeregrineView";
         if !is_own && !editors.iter().any(|e| e.id == editor.id) {
             editors.push(editor);
         }

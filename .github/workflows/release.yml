@@ -48,7 +48,11 @@ jobs:
           Copy-Item target/release/peregrineview.exe portable/PeregrineView.exe
           Compress-Archive portable/PeregrineView.exe "dist/peregrineview_${version}_x64-portable.zip"
 
+      # Unsigned: it is only for uploading to Partner Center, which signs it.
+      - name: Make the Microsoft Store package
+        run: powershell -File assets/msix/make-msix.ps1
+
       - name: Upload to a draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" --draft --title "PeregrineView ${{ github.ref_name }}" --generate-notes (Get-ChildItem dist/*.exe, dist/*.zip).FullName
+        run: gh release create "${{ github.ref_name }}" --draft --title "PeregrineView ${{ github.ref_name }}" --generate-notes (Get-ChildItem dist/*.exe, dist/*.zip, dist/*.msix).FullName
