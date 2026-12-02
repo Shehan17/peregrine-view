@@ -18,6 +18,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::AppEvent;
 use crate::color;
+use crate::export::{self, ExportArea, Outcome, Picture, SCALES};
 use crate::icon::IconImages;
 use crate::loader::{self, Document, Source};
 use crate::platform::Editor;
@@ -25,7 +26,10 @@ use crate::platform::trash::{self, TrashError};
 use crate::render::{self, Backdrop, Frame, Job, Pick, PickKey, Renderer};
 use crate::text::TextRenderer;
 use crate::settings::{self, Monitor, Settings, WindowPlace};
-use crate::ui::{self, Background, Banner, Button, Canvas, EditScene, Hit, Info, MenuRow, MenuScene, PickerScene, Scene, Theme, Ui};
+use crate::ui::{
+    self, Background, Banner, Button, Canvas, EditScene, ExportControl, ExportScene, Hit, Info, MenuRow, MenuScene, PickerScene, Scene,
+    Theme, Ui,
+};
 use crate::watch::{self, FileWatcher};
 use crate::view::{self, Limits, View};
 
@@ -129,6 +133,15 @@ pub struct App {
     pick_screen: Option<u32>,
     /// Kept open, since on Linux what is put on the clipboard lasts only as long as this.
     clipboard: Option<arboard::Clipboard>,
+    /// True while the Save PNG and Copy panel is open.
+    export_open: bool,
+    /// The area and size picked in it, remembered in the settings.
+    export_area: ExportArea,
+    export_scale: u32,
+    /// The export panel's control under the cursor.
+    export_hover: Option<ExportControl>,
+    /// True from starting a save or copy until it is done, so only one runs.
+    exporting: bool,
     cursor_icon: CursorIcon,
     /// True from opening a file until its load finishes.
     loading: bool,
@@ -244,6 +257,11 @@ impl App {
             pick_exact: None,
             pick_screen: None,
             clipboard: None,
+            export_open: false,
+            export_area: settings.export_area,
+            export_scale: settings.export_scale,
+            export_hover: None,
+            exporting: false,
             cursor_icon: CursorIcon::Default,
             loading: false,
             dialog_open: false,
@@ -741,6 +759,165 @@ impl App {
         }
     }
 
+    /// What an export needs to know about the open picture.
+    fn export_picture(&self) -> Option<Picture> {
+        let doc = self.doc.as_ref()?;
+        Some(Picture {
+            size: doc.size,
+            base: doc.base,
+            bounds: doc.bounds,
+            view: self.view,
+            viewport: (self.viewport.width, self.viewport.height),
+        })
+    }
+
+    fn export_scene(&self) -> Option<ExportScene> {
+        if !self.export_open {
+            return None;
+        }
+        let picture = self.export_picture()?;
+        let plans = SCALES.map(|scale| export::plan(self.export_area, scale, &picture));
+        let picked = SCALES.iter().position(|&s| s == self.export_scale).and_then(|i| plans[i]);
+        Some(ExportScene {
+            area: self.export_area,
+            scale: self.export_scale,
+            areas_enabled: ExportArea::ALL.map(|area| export::offers(area, &picture)),
+            sizes: plans.map(|plan| plan.map(|plan| plan.size)),
+            shrunk: picked.is_some_and(|plan| plan.shrunk),
+            hovered: self.export_hover,
+        })
+    }
+
+    fn toggle_export(&mut self) {
+        if self.export_open {
+            self.close_export();
+        } else if self.doc.is_some() {
+            self.close_menu();
+            // The remembered area may not suit this picture.
+            if let Some(picture) = self.export_picture()
+                && !export::offers(self.export_area, &picture)
+            {
+                self.export_area = ExportArea::Page;
+            }
+            self.export_open = true;
+            self.update_hover();
+            self.request_redraw();
+        }
+    }
+
+    fn close_export(&mut self) {
+        if self.export_open {
+            self.export_open = false;
+            self.export_hover = None;
+            self.update_hover();
+            self.request_redraw();
+        }
+    }
+
+    /// Does what a click on an export panel control asks.
+    fn on_export_control(&mut self, control: ExportControl) {
+        match control {
+            ExportControl::Area(area) => self.export_area = area,
+            ExportControl::Scale(scale) => self.export_scale = scale,
+            ExportControl::Copy => {
+                self.close_export();
+                self.copy_picture();
+            }
+            ExportControl::Save => {
+                self.close_export();
+                self.save_png();
+            }
+        }
+        if matches!(control, ExportControl::Area(_) | ExportControl::Scale(_)) {
+            self.save_settings();
+            self.update_hover();
+            self.request_redraw();
+        }
+    }
+
+    /// The area and size to export with: the ones picked, or for a picture
+    /// they don't suit, the page and the largest size that fits.
+    fn export_plan(&self) -> Option<(export::Plan, u32)> {
+        let picture = self.export_picture()?;
+        let area = if export::offers(self.export_area, &picture) { self.export_area } else { ExportArea::Page };
+        let fits = |scale: u32| export::plan(area, scale, &picture).map(|plan| (plan, scale));
+        fits(self.export_scale).or_else(|| SCALES.into_iter().rev().filter(|&s| s < self.export_scale).find_map(fits))
+    }
+
+    /// Whether a save or copy can start now. Says why not when it can't.
+    fn can_export(&mut self) -> bool {
+        if self.exporting {
+            self.show_notice("Still working on the last picture.".into());
+            return false;
+        }
+        self.doc.is_some()
+    }
+
+    /// Asks where to save, then saves the picture as a PNG in the background.
+    fn save_png(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some((plan, scale)) = self.export_plan() else {
+            self.show_error("This picture is too big to save at this size.".into());
+            return;
+        };
+        let (Some(gfx), Some(doc)) = (&self.gfx, &self.doc) else { return };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save PNG")
+            .add_filter("PNG image", &["png"])
+            .set_file_name(export::file_name(&doc.name, scale))
+            .set_parent(&*gfx.window);
+        if let Some(folder) = doc.path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(folder);
+        }
+        match export::spawn_save(doc.tree.clone(), plan, dialog, self.proxy.clone()) {
+            Ok(()) => self.exporting = true,
+            Err(e) => {
+                eprintln!("could not start export thread: {e}");
+                self.show_error("The picture couldn't be saved.".into());
+            }
+        }
+    }
+
+    /// Draws the picture in the background, then puts it on the clipboard.
+    fn copy_picture(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some((plan, _)) = self.export_plan() else {
+            self.show_error("This picture is too big to copy at this size.".into());
+            return;
+        };
+        let Some(doc) = &self.doc else { return };
+        match export::spawn_copy(doc.tree.clone(), plan, self.proxy.clone()) {
+            Ok(()) => self.exporting = true,
+            Err(e) => {
+                eprintln!("could not start export thread: {e}");
+                self.show_error("The picture couldn't be copied.".into());
+            }
+        }
+    }
+
+    fn on_exported(&mut self, outcome: Outcome) {
+        if !matches!(outcome, Outcome::Working(_)) {
+            self.exporting = false;
+        }
+        match outcome {
+            Outcome::Working(message) => self.show_notice(message),
+            Outcome::Saved(name) => self.show_notice(format!("Saved {name}")),
+            Outcome::Copy { png, image } => {
+                let (w, h) = (image.width(), image.height());
+                match crate::platform::clipboard::copy_image(png, &image, self.hwnd()) {
+                    Ok(()) => self.show_notice(format!("Copied the picture ({w} × {h})")),
+                    Err(e) => self.show_error(e.to_string()),
+                }
+            }
+            Outcome::Cancelled => {}
+            Outcome::Failed(message) => self.show_error(message),
+        }
+    }
+
     /// Puts the picture's own color under the cursor on the clipboard.
     fn copy_color(&mut self) {
         let Some(pick) = self.pick_here() else { return };
@@ -790,7 +967,14 @@ impl App {
     }
 
     fn settings(&self) -> Settings {
-        Settings { background: self.background, canvas: self.canvas, editor: self.editor.clone(), window: self.place }
+        Settings {
+            background: self.background,
+            canvas: self.canvas,
+            editor: self.editor.clone(),
+            window: self.place,
+            export_area: self.export_area,
+            export_scale: self.export_scale,
+        }
     }
 
     fn save_settings(&self) {
@@ -884,6 +1068,7 @@ impl App {
                 exact: self.pick_exact.filter(|(key, _)| key.doc == self.doc_id).map(|(_, rgba)| rgba),
                 screen: self.pick_screen,
             }),
+            export: self.export_scene(),
         }
     }
 
@@ -903,6 +1088,7 @@ impl App {
             Button::Canvas => self.cycle_canvas(),
             Button::Effects => self.toggle_effects(),
             Button::Picker => self.toggle_picker(),
+            Button::Export => self.toggle_export(),
             Button::Delete => self.ask_delete(),
         }
     }
@@ -935,10 +1121,18 @@ impl App {
             self.menu_highlight = Some(row);
             self.request_redraw();
         }
+        let export_hover = match hit {
+            Some(Hit::Export(control)) => Some(control),
+            _ => None,
+        };
+        if export_hover != self.export_hover {
+            self.export_hover = export_hover;
+            self.request_redraw();
+        }
         self.over_ui = hit.is_some();
         let icon = if self.drag_from.is_some() {
             CursorIcon::Grabbing
-        } else if hovered.is_some() || matches!(hit, Some(Hit::MenuItem(_))) {
+        } else if hovered.is_some() || matches!(hit, Some(Hit::MenuItem(_) | Hit::Export(_))) {
             CursorIcon::Pointer
         } else if self.picking() {
             CursorIcon::Crosshair
@@ -1087,6 +1281,7 @@ impl App {
         if self.menu_open || self.editable_path().is_none() {
             return;
         }
+        self.close_export();
         self.menu_open = true;
         self.menu_highlight = self.first_highlight();
         // List again each time, so newly installed apps show up.
@@ -1446,9 +1641,14 @@ impl App {
                     self.pick(row);
                     return;
                 }
-                // A click outside the open menu only closes it.
+                Some(Hit::Export(control)) if button == MouseButton::Left => {
+                    self.on_export_control(control);
+                    return;
+                }
+                // A click outside the open menu or panel only closes it.
                 Some(Hit::Dismiss) => {
                     self.close_menu();
+                    self.close_export();
                     return;
                 }
                 Some(_) => return,
@@ -1516,6 +1716,21 @@ impl App {
             return;
         }
         self.hide_tooltip();
+        // The open export panel takes Escape and Enter.
+        if self.export_open {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.close_export();
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.close_export();
+                    self.save_png();
+                    return;
+                }
+                _ => {}
+            }
+        }
         // The open menu takes the keys it uses first.
         if self.menu_open {
             match &event.logical_key {
@@ -1557,6 +1772,8 @@ impl App {
                 match c.to_lowercase().as_str() {
                     "o" if once => self.open_dialog(),
                     "v" if once => self.paste(),
+                    "s" if once => self.toggle_export(),
+                    "c" if once => self.copy_picture(),
                     "w" | "q" if once => self.exit_requested = true,
                     // Browsers and most viewers zoom with Ctrl/Cmd and these keys.
                     "+" | "=" => self.zoom_at(KEY_ZOOM, center),
@@ -1938,6 +2155,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Rendered(frame) => self.on_rendered(frame),
             AppEvent::RenderFailed { generation } => self.on_render_failed(generation),
             AppEvent::Picked { key, rgba } => self.on_picked(key, rgba),
+            AppEvent::Exported(outcome) => self.on_exported(outcome),
             AppEvent::FolderChecked { path, others } => {
                 if self.nav_path.as_ref() == Some(&path) && others != self.nav_others {
                     self.nav_others = others;
@@ -2066,6 +2284,7 @@ impl ApplicationHandler<AppEvent> for App {
                     self.request_redraw();
                 }
                 self.close_menu();
+                self.close_export();
             }
             // Linux sends no ThemeChanged, so check again when the user comes back.
             #[cfg(target_os = "linux")]

@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use resvg::tiny_skia::{PixmapMut, Transform};
+use resvg::tiny_skia::{IntSize, Pixmap, PixmapMut, Transform};
 use resvg::usvg;
 use winit::event_loop::EventLoopProxy;
 
@@ -203,7 +203,7 @@ fn render(job: &Job) -> Option<Frame> {
         let strips = if job.tree.filters().is_empty() { strip_count(job.height as usize, job.idle) } else { 1 };
         let rows = (job.height as usize).div_ceil(strips).max(1);
         let queue: Vec<(usize, &mut [u32])> = pixels.chunks_mut(rows * width).enumerate().map(|(i, s)| (i * rows, s)).collect();
-        draw_strips(queue, job, transform);
+        draw_strips(queue, |top, strip| draw_strip(strip, top, job, transform));
     }
     Some(Frame {
         generation: job.generation,
@@ -217,6 +217,29 @@ fn render(job: &Job) -> Option<Frame> {
     })
 }
 
+/// Draws `tree` with `transform` into a transparent image of `size`, on
+/// several threads, for saving or copying. None when there isn't memory for it.
+pub fn render_image(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) -> Option<Pixmap> {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut data = try_vec(len)?;
+    data.resize(len, 0u8);
+    if width > 0 {
+        // Pictures with filters are drawn whole, as in `render`.
+        let strips = if tree.filters().is_empty() { strip_count(height, false) } else { 1 };
+        let rows = height.div_ceil(strips).max(1);
+        let queue: Vec<(usize, &mut [u8])> = data.chunks_mut(rows * width * 4).enumerate().map(|(i, s)| (i * rows, s)).collect();
+        draw_strips(queue, |top, strip| {
+            let strip_rows = (strip.len() / (width * 4)) as u32;
+            if let Some(mut pixmap) = PixmapMut::from_bytes(strip, size.0, strip_rows) {
+                let shifted = transform.post_translate(0.0, -(top as f32));
+                draw_visible(tree.root(), shifted, (size.0 as f32, strip_rows as f32), None, &mut pixmap);
+            }
+        });
+    }
+    Pixmap::from_vec(data, IntSize::from_wh(size.0, size.1)?)
+}
+
 /// How many strips to cut a render of `height` rows into, one per thread.
 /// Background work gets half the threads.
 fn strip_count(height: usize, idle: bool) -> usize {
@@ -227,17 +250,17 @@ fn strip_count(height: usize, idle: bool) -> usize {
     (height / MIN_STRIP_ROWS).clamp(1, threads)
 }
 
-/// Draws each strip (its first row, its pixels) of the job's picture, on
-/// one thread per strip. Strips that a thread couldn't start for are drawn
-/// by the ones that did, or by this thread.
-fn draw_strips(strips: Vec<(usize, &mut [u32])>, job: &Job, transform: Transform) {
+/// Draws each strip (its first row, its pixels) with `draw`, on one thread
+/// per strip. Strips that a thread couldn't start for are drawn by the ones
+/// that did, or by this thread.
+fn draw_strips<T: Send>(strips: Vec<(usize, &mut [T])>, draw: impl Fn(usize, &mut [T]) + Sync) {
     let helpers = strips.len() - 1;
     let queue = Mutex::new(strips);
     let work = || {
         loop {
             // A poisoned lock means another strip panicked; stop drawing.
             let Some((top, strip)) = queue.lock().ok().and_then(|mut q| q.pop()) else { return };
-            draw_strip(strip, top, job, transform);
+            draw(top, strip);
         }
     };
     std::thread::scope(|scope| {
@@ -594,7 +617,7 @@ mod tests {
         let mut pixels = vec![0xFFFFFF; (width * height) as usize];
         let strips: Vec<(usize, &mut [u32])> = pixels.chunks_mut(37 * width as usize).enumerate().map(|(i, s)| (i * 37, s)).collect();
         assert!(strips.len() > 1);
-        draw_strips(strips, &job, Transform::identity());
+        draw_strips(strips, |top, strip| draw_strip(strip, top, &job, Transform::identity()));
         let diffs: Vec<u8> = expected
             .pixels()
             .iter()
@@ -680,6 +703,24 @@ mod tests {
         let mut dst = vec![0; 8];
         blit_preview(&[1, 2], (4, 2), view(1.0, 0.0, 0.0), &mut dst, (4, 2), view(1.0, 0.0, 0.0), Some(BG));
         assert_eq!(dst, vec![BG; 8]);
+    }
+
+    #[test]
+    fn export_image_matches_resvg_and_stays_transparent() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="300">
+            <circle cx="25" cy="150" r="20" fill="#3A7D44" fill-opacity="0.5"/>
+            <rect y="10" width="50" height="40" fill="orange"/>
+        </svg>"##;
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let transform = Transform::from_scale(2.0, 2.0);
+        let image = render_image(&tree, transform, (100, 600)).unwrap();
+        let mut expected = Pixmap::new(100, 600).unwrap();
+        resvg::render(&tree, transform, &mut expected.as_mut());
+        let worst = image.data().iter().zip(expected.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "{worst}");
+        // Nothing is drawn behind the picture.
+        assert_eq!(image.pixel(0, 0).unwrap().alpha(), 0);
+        assert_eq!(render_image(&tree, transform, (0, 0)).map(|i| i.width()), None);
     }
 
     #[test]

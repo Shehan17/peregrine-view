@@ -2,6 +2,7 @@
 
 mod app;
 mod color;
+mod export;
 mod icon;
 mod loader;
 mod nav;
@@ -35,6 +36,8 @@ pub enum AppEvent {
     RenderFailed { generation: u64 },
     /// The picture's own color at the color picker's pixel, as premultiplied RGBA.
     Picked { key: render::PickKey, rgba: [u8; 4] },
+    /// How a Save PNG or Copy is going, or how it went.
+    Exported(export::Outcome),
     /// Whether the folder of `path` has SVGs other than it, for Next and Previous.
     FolderChecked { path: PathBuf, others: bool },
     /// An SVG other than the open file was added to, removed from or renamed in its folder.

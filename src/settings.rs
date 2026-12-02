@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::export::{ExportArea, SCALES};
 use crate::platform::Editor;
 use crate::ui::{Background, Canvas};
 
@@ -17,11 +18,21 @@ pub struct Settings {
     pub editor: Option<Editor>,
     /// Where the window was when the app last closed.
     pub window: Option<WindowPlace>,
+    /// The area and size last picked for Save PNG and Copy.
+    pub export_area: ExportArea,
+    pub export_scale: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { background: Background::Checkerboard, canvas: Canvas::Theme, editor: None, window: None }
+        Settings {
+            background: Background::Checkerboard,
+            canvas: Canvas::Theme,
+            editor: None,
+            window: None,
+            export_area: ExportArea::Page,
+            export_scale: 1,
+        }
     }
 }
 
@@ -189,6 +200,12 @@ fn parse(text: &str) -> Settings {
             "window_position" => position = parse_pair(value),
             "window_size" => size = parse_pair::<u32>(value).filter(|&(w, h)| w > 0 && h > 0),
             "window_maximized" => maximized = value == "true",
+            "export_area" => settings.export_area = ExportArea::from_key(value).unwrap_or(settings.export_area),
+            "export_scale" => {
+                if let Some(scale) = value.parse().ok().filter(|s| SCALES.contains(s)) {
+                    settings.export_scale = scale;
+                }
+            }
             _ => {}
         }
     }
@@ -213,6 +230,7 @@ fn serialize(settings: &Settings) -> String {
         Canvas::Dark => "dark",
     };
     let mut text = format!("background={background}\ncanvas={canvas}\n");
+    text.push_str(&format!("export_area={}\nexport_scale={}\n", settings.export_area.key(), settings.export_scale));
     if let Some(editor) = &settings.editor {
         // A line break would split a value; real program paths and names have none.
         let line = |s: &str| s.replace(['\r', '\n'], " ");
@@ -253,7 +271,14 @@ mod tests {
             name: "Inkscape vector graphics editor".into(),
         };
         let window = WindowPlace { position: Some((-1500, 40)), size: (1024, 768), maximized: true };
-        let settings = Settings { background: Background::Dark, canvas: Canvas::Dark, editor: Some(editor), window: Some(window) };
+        let settings = Settings {
+            background: Background::Dark,
+            canvas: Canvas::Dark,
+            editor: Some(editor),
+            window: Some(window),
+            export_area: ExportArea::Screen,
+            export_scale: 4,
+        };
         assert_eq!(parse(&serialize(&settings)), settings);
         // Wayland gives no position.
         let window = WindowPlace { position: None, size: (800, 600), maximized: false };
@@ -340,5 +365,9 @@ mod tests {
         assert_eq!(parse("background=purple\nnonsense\nother=1"), Settings::default());
         assert_eq!(parse(" background = dark \r\n").background, Background::Dark);
         assert_eq!(parse("\u{feff}background=dark\n").background, Background::Dark);
+        // Only the offered sizes.
+        assert_eq!(parse("export_scale=3\n").export_scale, 1);
+        assert_eq!(parse("export_scale=2\nexport_area=drawing\n").export_scale, 2);
+        assert_eq!(parse("export_area=everything\n").export_area, ExportArea::Page);
     }
 }

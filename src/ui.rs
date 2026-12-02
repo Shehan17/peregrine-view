@@ -8,6 +8,7 @@ use resvg::tiny_skia::{
 };
 
 use crate::color;
+use crate::export::{ExportArea, SCALES};
 use crate::render::{Backdrop, Fill};
 use crate::text::TextRenderer;
 
@@ -43,6 +44,15 @@ const MENU_SEPARATOR: f32 = 9.0;
 /// Where menu labels start, leaving room for the check mark.
 const MENU_TEXT_X: f32 = 34.0;
 const MENU_MIN_WIDTH: f32 = 180.0;
+const EXPORT_WIDTH: f32 = 248.0;
+/// The small "Area" and "Size" headings in the export panel.
+const EXPORT_HEADING: f32 = 24.0;
+const EXPORT_SEGMENT: f32 = 30.0;
+const EXPORT_SEGMENT_GAP: f32 = 4.0;
+/// The line that says how big the picture will be.
+const EXPORT_SIZE_LINE: f32 = 28.0;
+const EXPORT_BUTTON: f32 = 32.0;
+const EXPORT_BUTTON_GAP: f32 = 6.0;
 const CHECKER_CELL: f32 = 8.0;
 /// The round Previous and Next buttons at the window's left and right middle.
 const SIDE_BUTTON: f32 = 44.0;
@@ -215,6 +225,8 @@ pub enum Button {
     Effects,
     /// Turns the color picker on or off.
     Picker,
+    /// Opens the panel to save the picture as a PNG or copy it.
+    Export,
     /// Moves the open file to the Recycle Bin or Trash.
     Delete,
     /// The round Previous button at the window's left middle.
@@ -273,6 +285,7 @@ const TOOLBAR_ITEMS: &[Item] = &[
     Item::Button(Button::Effects),
     Item::Separator,
     Item::Button(Button::Picker),
+    Item::Button(Button::Export),
     Item::Separator,
     Item::Button(Button::Delete),
 ];
@@ -387,6 +400,51 @@ pub struct Scene {
     pub picker_on: bool,
     /// The color picker's label, while the cursor is over the picture.
     pub picker: Option<PickerScene>,
+    /// The Save PNG and Copy panel, while it is open.
+    pub export: Option<ExportScene>,
+}
+
+/// A control in the export panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportControl {
+    Area(ExportArea),
+    /// A size, as a multiple of the area's own size.
+    Scale(u32),
+    Copy,
+    Save,
+}
+
+/// The panel above the Export button: which area, what size, and Copy or Save.
+pub struct ExportScene {
+    pub area: ExportArea,
+    pub scale: u32,
+    /// Whether each area of `ExportArea::ALL` can be picked.
+    pub areas_enabled: [bool; 3],
+    /// The picture's size in pixels at each of `SCALES`, for the picked
+    /// area. None when it would be too big.
+    pub sizes: [Option<(u32, u32)>; 3],
+    /// True when the picked area is too big at its own size, so it is made smaller.
+    pub shrunk: bool,
+    pub hovered: Option<ExportControl>,
+}
+
+impl ExportScene {
+    /// The picture's size in pixels with the current choices, when it can be made.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        SCALES.iter().position(|&s| s == self.scale).and_then(|i| self.sizes[i])
+    }
+
+    fn enabled(&self, control: ExportControl) -> bool {
+        match control {
+            ExportControl::Area(area) => {
+                ExportArea::ALL.iter().position(|&a| a == area).is_some_and(|i| self.areas_enabled[i])
+            }
+            ExportControl::Scale(scale) => {
+                SCALES.iter().position(|&s| s == scale).is_some_and(|i| self.sizes[i].is_some())
+            }
+            ExportControl::Copy | ExportControl::Save => self.size().is_some(),
+        }
+    }
 }
 
 /// The color under the cursor, for the color picker's label.
@@ -518,6 +576,85 @@ pub fn menu_layout(window: (u32, u32), scale: f32, edit: &EditScene, menu: &Menu
     layout
 }
 
+#[derive(Debug, PartialEq)]
+pub struct ExportLayout {
+    pub panel: Rect,
+    /// The "Area" and "Size" headings.
+    pub headings: [Rect; 2],
+    /// One row per area of `ExportArea::ALL`.
+    pub areas: [Rect; 3],
+    /// One segment per size of `SCALES`.
+    pub scales: [Rect; 3],
+    /// The line that says how big the picture will be.
+    pub size_line: Rect,
+    pub copy: Rect,
+    pub save: Rect,
+}
+
+/// The export panel, just above the toolbar and centered on its Export
+/// button, kept inside the window.
+pub fn export_layout(window: (u32, u32), scale: f32, effects: bool) -> ExportLayout {
+    let toolbar = toolbar_layout(window, scale, effects);
+    let anchor = toolbar.buttons.iter().find(|(b, _)| *b == Button::Export).map_or(toolbar.panel, |&(_, r)| r);
+    let window_w = window.0 as f32 / scale;
+    let width = EXPORT_WIDTH.min(window_w - 2.0 * EDGE).max(1.0);
+    let center = (anchor.x as f32 + anchor.w as f32 / 2.0) / scale;
+    let x = (center - width / 2.0).min(window_w - EDGE - width).max(EDGE).round();
+    let inner_x = x + MENU_PAD;
+    let inner_w = width - 2.0 * MENU_PAD;
+    let height = MENU_PAD
+        + 2.0 * EXPORT_HEADING
+        + 3.0 * MENU_ROW
+        + EXPORT_SEGMENT
+        + EXPORT_SIZE_LINE
+        + EXPORT_BUTTON
+        + 2.0 * MENU_PAD;
+    let top = (toolbar.panel.y as f32 / scale - MENU_GAP - height).round();
+    let row = |y: f32, h: f32| Rect::scaled(inner_x, y, inner_w, h, scale);
+
+    let mut y = top + MENU_PAD;
+    let area_heading = row(y, EXPORT_HEADING);
+    y += EXPORT_HEADING;
+    let areas = [0.0, 1.0, 2.0].map(|i| row(y + i * MENU_ROW, MENU_ROW));
+    y += 3.0 * MENU_ROW;
+    let size_heading = row(y, EXPORT_HEADING);
+    y += EXPORT_HEADING;
+    let segment_w = (inner_w - 2.0 * EXPORT_SEGMENT_GAP) / 3.0;
+    let scales = [0.0, 1.0, 2.0].map(|i| {
+        Rect::scaled(inner_x + i * (segment_w + EXPORT_SEGMENT_GAP), y, segment_w, EXPORT_SEGMENT, scale)
+    });
+    y += EXPORT_SEGMENT;
+    let size_line = row(y, EXPORT_SIZE_LINE);
+    y += EXPORT_SIZE_LINE;
+    let button_w = (inner_w - EXPORT_BUTTON_GAP) / 2.0;
+    ExportLayout {
+        panel: Rect::scaled(x, top, width, height, scale),
+        headings: [area_heading, size_heading],
+        areas,
+        scales,
+        size_line,
+        copy: Rect::scaled(inner_x, y, button_w, EXPORT_BUTTON, scale),
+        save: Rect::scaled(inner_x + button_w + EXPORT_BUTTON_GAP, y, button_w, EXPORT_BUTTON, scale),
+    }
+}
+
+/// The export control at `point`, if any.
+fn export_control(layout: &ExportLayout, point: (f32, f32)) -> Option<ExportControl> {
+    let area = ExportArea::ALL.into_iter().zip(&layout.areas).find(|(_, r)| r.contains(point));
+    let scale = SCALES.into_iter().zip(&layout.scales).find(|(_, r)| r.contains(point));
+    if let Some((area, _)) = area {
+        Some(ExportControl::Area(area))
+    } else if let Some((scale, _)) = scale {
+        Some(ExportControl::Scale(scale))
+    } else if layout.copy.contains(point) {
+        Some(ExportControl::Copy)
+    } else if layout.save.contains(point) {
+        Some(ExportControl::Save)
+    } else {
+        None
+    }
+}
+
 /// How wide the info bar may be, in window pixels.
 fn info_max_width(window_w: u32, scale: f32) -> i32 {
     (window_w as f32 - 2.0 * EDGE * scale).max(40.0 * scale) as i32
@@ -535,6 +672,8 @@ pub enum Hit {
     Button(Button),
     /// A row of the app menu.
     MenuItem(usize),
+    /// A control in the export panel.
+    Export(ExportControl),
     /// UI that takes the click but does nothing: a panel or a disabled button.
     Inert,
     /// Anywhere outside the open app menu. A click there only closes it.
@@ -543,6 +682,23 @@ pub enum Hit {
 
 pub fn hit(scene: &Scene, point: (f32, f32)) -> Option<Hit> {
     let scale = scale_or_one(scene.scale);
+    if let Some(export) = &scene.export
+        && scene.info.is_some()
+    {
+        let layout = export_layout(scene.window, scale, scene.effects.is_some());
+        if let Some(control) = export_control(&layout, point) {
+            return Some(if export.enabled(control) { Hit::Export(control) } else { Hit::Inert });
+        }
+        if layout.panel.contains(point) {
+            return Some(Hit::Inert);
+        }
+        // The Export button closes the panel again.
+        let toolbar = toolbar_layout(scene.window, scale, scene.effects.is_some());
+        if toolbar.buttons.iter().any(|&(b, r)| b == Button::Export && r.contains(point)) {
+            return Some(Hit::Button(Button::Export));
+        }
+        return Some(Hit::Dismiss);
+    }
     if let Some(edit) = &scene.edit {
         let layout = edit_layout(scene.window, scale, edit);
         if let Some(menu) = &scene.menu {
@@ -620,6 +776,7 @@ pub fn tooltip_text(button: Button, scene: &Scene) -> String {
         Button::Effects => "Turn effects on: blur, shadow (X)".into(),
         Button::Picker if scene.picker_on => "Stop picking colors (I)".into(),
         Button::Picker => "Pick a color (I)".into(),
+        Button::Export => format!("Save or copy as PNG ({primary}+S)"),
         Button::Delete => format!("Move to the {bin} (Delete)"),
     }
 }
@@ -728,8 +885,22 @@ struct ToolbarKey {
     nav_enabled: bool,
     delete_enabled: bool,
     picker_on: bool,
+    export_open: bool,
     hovered: Option<Button>,
     pressed: Option<Button>,
+}
+
+#[derive(PartialEq)]
+struct ExportKey {
+    scale: f32,
+    theme: Theme,
+    area: ExportArea,
+    export_scale: u32,
+    areas_enabled: [bool; 3],
+    sizes: [Option<(u32, u32)>; 3],
+    shrunk: bool,
+    hovered: Option<ExportControl>,
+    size: (i32, i32),
 }
 
 #[derive(PartialEq)]
@@ -805,6 +976,7 @@ pub struct Ui {
     sides: [Cached<SideKey>; 2],
     tooltip: Cached<TooltipKey>,
     picker: Cached<PickerKey>,
+    export: Cached<ExportKey>,
 }
 
 impl Ui {
@@ -832,6 +1004,7 @@ impl Ui {
                 nav_enabled: scene.nav_enabled,
                 delete_enabled: scene.delete_enabled,
                 picker_on: scene.picker_on,
+                export_open: scene.export.is_some(),
                 hovered: scene.hovered,
                 pressed: scene.pressed,
             };
@@ -883,6 +1056,25 @@ impl Ui {
                     if let Some(pixmap) = pixmap {
                         composite(dst, scene.window, pixmap, layout.panel.x.into(), layout.panel.y.into());
                     }
+                }
+            }
+
+            if let Some(export) = &scene.export {
+                let layout = export_layout(scene.window, scale, scene.effects.is_some());
+                let key = ExportKey {
+                    scale,
+                    theme: scene.theme,
+                    area: export.area,
+                    export_scale: export.scale,
+                    areas_enabled: export.areas_enabled,
+                    sizes: export.sizes,
+                    shrunk: export.shrunk,
+                    hovered: export.hovered,
+                    size: (layout.panel.w, layout.panel.h),
+                };
+                let pixmap = self.export.get(key, || draw_export(text, palette, export, &layout, scale));
+                if let Some(pixmap) = pixmap {
+                    composite(dst, scene.window, pixmap, layout.panel.x.into(), layout.panel.y.into());
                 }
             }
 
@@ -981,8 +1173,8 @@ fn draw_toolbar(
     for &(button, rect) in &layout.buttons {
         let rect = rect.offset(-panel.x, -panel.y);
         let enabled = is_enabled(scene, button);
-        // The picker's button stays lit while the picker is on.
-        let on = button == Button::Picker && scene.picker_on;
+        // The picker's button stays lit while the picker is on, and Export's while its panel is open.
+        let on = (button == Button::Picker && scene.picker_on) || (button == Button::Export && scene.export.is_some());
         if enabled && (scene.hovered == Some(button) || on) {
             let fill = if on || scene.pressed == Some(button) { palette.pressed } else { palette.hover };
             fill_rounded(&mut pixmap, rect, BUTTON_RADIUS * scale, fill);
@@ -1128,6 +1320,94 @@ fn draw_picker(text: &TextRenderer, palette: &Palette, lines: &[([u8; 4], String
         let baseline = top + (row - line_height) / 2.0 + ascent;
         text.draw(&mut pixmap, label, size, (pad_x + swatch + gap).round(), baseline.round(), palette.text);
     }
+    Some(pixmap)
+}
+
+/// The export panel: area choices as radio buttons, sizes as a segmented
+/// row, the size in pixels, and the Copy and Save PNG buttons.
+fn draw_export(text: &TextRenderer, palette: &Palette, export: &ExportScene, layout: &ExportLayout, scale: f32) -> Option<Pixmap> {
+    let panel = layout.panel;
+    let mut pixmap = Pixmap::new(panel.w.max(1) as u32, panel.h.max(1) as u32)?;
+    draw_panel(&mut pixmap, palette, scale);
+    let size = UI_FONT_SIZE * scale;
+    let (ascent, line_height) = text.line_metrics(size);
+    let baseline = |rect: Rect| (rect.y as f32 + (rect.h as f32 - line_height) / 2.0 + ascent).round();
+    let centered = |pixmap: &mut Pixmap, rect: Rect, s: &str, color: [u8; 3]| {
+        let x = rect.x as f32 + (rect.w as f32 - text.measure(s, size)) / 2.0;
+        text.draw(pixmap, s, size, x.round(), baseline(rect), color);
+    };
+    let outline = |pixmap: &mut Pixmap, rect: Rect, color: [u8; 4]| {
+        let (x, y, w, h) = (rect.x as f32 + 0.5, rect.y as f32 + 0.5, rect.w as f32 - 1.0, rect.h as f32 - 1.0);
+        if let Some(path) = rounded_rect(x, y, w, h, BUTTON_RADIUS * scale - 0.5) {
+            let stroke = Stroke { width: 1.0, ..Stroke::default() };
+            pixmap.stroke_path(&path, &paint(color), &stroke, Transform::identity(), None);
+        }
+    };
+    let lit = |control: ExportControl| export.hovered == Some(control) && export.enabled(control);
+
+    for (heading, label) in layout.headings.iter().zip(["Area", "Size"]) {
+        let rect = heading.offset(-panel.x, -panel.y);
+        text.draw(&mut pixmap, label, size, (rect.x as f32 + 8.0 * scale).round(), baseline(rect), palette.muted);
+    }
+
+    let text_x = (MENU_TEXT_X - MENU_PAD) * scale;
+    for (area, row) in ExportArea::ALL.into_iter().zip(&layout.areas) {
+        let rect = row.offset(-panel.x, -panel.y);
+        let control = ExportControl::Area(area);
+        let enabled = export.enabled(control);
+        if lit(control) {
+            fill_rounded(&mut pixmap, rect, BUTTON_RADIUS * scale, palette.hover);
+        }
+        let ink = if enabled { palette.text } else { palette.muted };
+        let (cx, cy) = (rect.x as f32 + 17.0 * scale, rect.y as f32 + rect.h as f32 / 2.0);
+        if let Some(ring) = PathBuilder::from_circle(cx, cy, 6.5 * scale) {
+            let stroke = Stroke { width: 1.5 * scale, ..Stroke::default() };
+            pixmap.stroke_path(&ring, &paint(opaque(ink)), &stroke, Transform::identity(), None);
+        }
+        if export.area == area
+            && let Some(dot) = PathBuilder::from_circle(cx, cy, 3.5 * scale)
+        {
+            pixmap.fill_path(&dot, &paint(opaque(ink)), FillRule::Winding, Transform::identity(), None);
+        }
+        text.draw(&mut pixmap, area.label(), size, (rect.x as f32 + text_x).round(), baseline(rect), ink);
+    }
+
+    for (s, segment) in SCALES.into_iter().zip(&layout.scales) {
+        let rect = segment.offset(-panel.x, -panel.y);
+        let control = ExportControl::Scale(s);
+        let enabled = export.enabled(control);
+        if export.scale == s && enabled {
+            fill_rounded(&mut pixmap, rect, BUTTON_RADIUS * scale, palette.pressed);
+        } else if lit(control) {
+            fill_rounded(&mut pixmap, rect, BUTTON_RADIUS * scale, palette.hover);
+        }
+        outline(&mut pixmap, rect, palette.border);
+        centered(&mut pixmap, rect, &format!("{s}×"), if enabled { palette.text } else { palette.muted });
+    }
+
+    let line = layout.size_line.offset(-panel.x, -panel.y);
+    let size_text = match export.size() {
+        Some((w, h)) if export.shrunk => format!("{w} × {h} px · shrunk to fit"),
+        Some((w, h)) => format!("{w} × {h} px"),
+        None => "Too big at this size".to_owned(),
+    };
+    centered(&mut pixmap, line, &size_text, palette.muted);
+
+    let ready = export.size().is_some();
+    let copy = layout.copy.offset(-panel.x, -panel.y);
+    if lit(ExportControl::Copy) {
+        fill_rounded(&mut pixmap, copy, BUTTON_RADIUS * scale, palette.hover);
+    }
+    outline(&mut pixmap, copy, palette.border);
+    centered(&mut pixmap, copy, "Copy", if ready { palette.text } else { palette.muted });
+
+    let save = layout.save.offset(-panel.x, -panel.y);
+    let mut fill = if lit(ExportControl::Save) { palette.accent_hover } else { palette.accent };
+    if !ready {
+        fill[3] = 0x59;
+    }
+    fill_rounded(&mut pixmap, save, BUTTON_RADIUS * scale, fill);
+    centered(&mut pixmap, save, "Save PNG…", palette.accent_text);
     Some(pixmap)
 }
 
@@ -1391,6 +1671,12 @@ fn button_icon(button: Button) -> Option<Path> {
             pb.close();
         }),
         Button::Effects => icon(sparkle),
+        // An arrow down into a tray.
+        Button::Export => icon(|pb| {
+            polyline(pb, &[(12.0, 4.0), (12.0, 15.0)]);
+            polyline(pb, &[(7.5, 10.5), (12.0, 15.0), (16.5, 10.5)]);
+            polyline(pb, &[(4.5, 15.5), (4.5, 19.5), (19.5, 19.5), (19.5, 15.5)]);
+        }),
         // An eyedropper: tube with its tip at the bottom left, collar, and bulb.
         Button::Picker => icon(|pb| {
             polyline(pb, &[(13.5, 7.5), (5.0, 16.0), (4.5, 19.5), (8.0, 19.0), (16.5, 10.5)]);
@@ -1663,6 +1949,7 @@ mod tests {
             tooltip: None,
             picker_on: false,
             picker: None,
+            export: None,
         }
     }
 
@@ -1684,7 +1971,7 @@ mod tests {
             assert!((left - right).abs() <= 2, "{left} vs {right} at {scale}");
             let bottom = window.1 as i32 - (layout.panel.y + layout.panel.h);
             assert!((bottom as f32 - TOOLBAR_BOTTOM * scale).abs() <= 1.0);
-            assert_eq!(layout.buttons.len(), 11);
+            assert_eq!(layout.buttons.len(), 12);
             assert_eq!(layout.separators.len(), 5);
         }
     }
@@ -1694,10 +1981,10 @@ mod tests {
         let layout = toolbar_layout((1000, 700), 1.5, false);
         let order: Vec<Button> = layout.buttons.iter().map(|(b, _)| *b).collect();
         use Button::*;
-        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Picker, Delete]);
+        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Picker, Export, Delete]);
         let with_effects = toolbar_layout((1000, 700), 1.5, true);
         let order: Vec<Button> = with_effects.buttons.iter().map(|(b, _)| *b).collect();
-        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Picker, Delete]);
+        assert_eq!(order, vec![Open, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Picker, Export, Delete]);
         assert!(with_effects.panel.w > layout.panel.w);
         for pair in layout.buttons.windows(2) {
             assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x);
@@ -1992,7 +2279,7 @@ mod tests {
     fn every_button_has_a_tooltip_on_screen() {
         use Button::*;
         let mut s = Scene { nav_enabled: true, effects: Some(false), edit: Some(edit()), ..scene(Some(info()), 1.5) };
-        let all = [Open, Edit, EditMenu, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Picker, Delete, SidePrevious, SideNext];
+        let all = [Open, Edit, EditMenu, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Picker, Export, Delete, SidePrevious, SideNext];
         for button in all {
             assert!(!tooltip_text(button, &s).is_empty(), "{button:?}");
             let rect = button_rect(&s, button, 1.5).unwrap_or_else(|| panic!("{button:?} has no place"));
@@ -2053,6 +2340,68 @@ mod tests {
             let mut dst = vec![0; 1000 * 700];
             banner.draw(&text, &mut dst, (1000, 700), 1.0, theme);
             assert!(dst.iter().any(|&p| p != 0));
+        }
+    }
+
+    fn export_scene() -> ExportScene {
+        ExportScene {
+            area: ExportArea::Page,
+            scale: 2,
+            areas_enabled: [true, false, true],
+            sizes: [Some((100, 50)), Some((200, 100)), None],
+            shrunk: false,
+            hovered: None,
+        }
+    }
+
+    #[test]
+    fn export_panel_sits_above_the_toolbar_inside_the_window() {
+        for (window, scale) in [((1000, 700), 1.0), ((1000, 700), 2.0), ((300, 700), 1.0)] {
+            let layout = export_layout(window, scale, true);
+            let toolbar = toolbar_layout(window, scale, true);
+            assert!(layout.panel.y + layout.panel.h <= toolbar.panel.y);
+            assert!(layout.panel.x >= 0 && layout.panel.x + layout.panel.w <= window.0 as i32, "{window:?} at {scale}");
+            let controls = layout.areas.iter().chain(&layout.scales).chain([&layout.copy, &layout.save]);
+            for rect in controls {
+                assert!(rect.y >= layout.panel.y && rect.y + rect.h <= layout.panel.y + layout.panel.h);
+            }
+        }
+    }
+
+    #[test]
+    fn export_panel_hits_only_what_can_be_used() {
+        let s = Scene { export: Some(export_scene()), ..scene(Some(info()), 1.0) };
+        let layout = export_layout(s.window, 1.0, false);
+        let at = |rect: Rect| hit(&s, center(rect));
+        assert_eq!(at(layout.areas[0]), Some(Hit::Export(ExportControl::Area(ExportArea::Page))));
+        // No drawing outside the page, and 4x is too big.
+        assert_eq!(at(layout.areas[1]), Some(Hit::Inert));
+        assert_eq!(at(layout.scales[1]), Some(Hit::Export(ExportControl::Scale(2))));
+        assert_eq!(at(layout.scales[2]), Some(Hit::Inert));
+        assert_eq!(at(layout.save), Some(Hit::Export(ExportControl::Save)));
+        assert_eq!(at(layout.copy), Some(Hit::Export(ExportControl::Copy)));
+        assert_eq!(at(layout.size_line), Some(Hit::Inert));
+        // The Export button closes it; anywhere else only dismisses it.
+        let export = toolbar_layout(s.window, 1.0, false).buttons.iter().find(|(b, _)| *b == Button::Export).unwrap().1;
+        assert_eq!(at(export), Some(Hit::Button(Button::Export)));
+        assert_eq!(hit(&s, (5.0, 5.0)), Some(Hit::Dismiss));
+        // With a size too big picked, Save and Copy can't be used.
+        let too_big = Scene { export: Some(ExportScene { scale: 4, ..export_scene() }), ..scene(Some(info()), 1.0) };
+        assert_eq!(hit(&too_big, center(layout.save)), Some(Hit::Inert));
+    }
+
+    #[test]
+    fn export_panel_draws_in_both_themes() {
+        let text = TextRenderer::new().unwrap();
+        for theme in [Theme::Light, Theme::Dark] {
+            for hovered in [None, Some(ExportControl::Save), Some(ExportControl::Area(ExportArea::Screen))] {
+                let export = ExportScene { hovered, ..export_scene() };
+                let s = Scene { theme, export: Some(export), ..scene(Some(info()), 1.5) };
+                let mut dst = vec![0; 1000 * 700];
+                Ui::default().draw(&text, &s, &mut dst);
+                let panel = export_layout(s.window, 1.5, false).panel;
+                assert_ne!(dst[(panel.y + 5) as usize * 1000 + (panel.x + panel.w / 2) as usize], 0);
+            }
         }
     }
 
