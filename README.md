@@ -23,6 +23,9 @@ The name comes from the peregrine falcon, the fastest animal, with very sharp ey
 - **Backgrounds.** Checkerboard, white or dark behind the picture, and theme, white or dark around it. Both are remembered.
 - **Effects off by default.** Filters like blur and shadow can take seconds to draw, so they start off. SVGs that have them get an Effects button (sparkle) in the toolbar to turn them on. The version with effects is drawn in the background after the file opens, so turning them on is usually instant.
 - **Sharp while moving.** After each sharp picture, a margin around the window is drawn in the background, so small pans stay sharp.
+- **Save as PNG or copy.** The Export button (or Ctrl+S) lets you pick the page, the whole drawing or what's on screen, at 1×, 2× or 4×, then save a PNG or copy the picture. Transparent parts stay transparent. Ctrl+C copies straight away with the last choices.
+- **Color picker.** Press `I` (or the eyedropper button) and point at the picture to see its color, and click to copy the hex code. Where the background shows through, it shows both the SVG's own color and the color on screen.
+- **Tooltips** on every button say what it does and its shortcut.
 - **Open in your editor** (Windows). Send the file to Inkscape, Illustrator or another app in one click.
 - **Delete** moves the file to the Recycle Bin or Trash, after asking.
 - **Handles real-world files.** Reads `.svgz`, UTF-16 files, files with no size or no `viewBox`, sizes in mm, cm or in, and linked images.
@@ -51,6 +54,8 @@ On macOS, use Cmd in place of Ctrl.
 | --- | --- |
 | Ctrl+O | Open a file |
 | Ctrl+V | Paste an SVG file or SVG code |
+| Ctrl+S | Save as PNG or copy: pick the area and size |
+| Ctrl+C | Copy the picture, with the last area and size |
 | `+` / `-` | Zoom in / out |
 | `0` or `F` | Fit to window |
 | `1` | Switch between 100% and fit |
@@ -61,6 +66,7 @@ On macOS, use Cmd in place of Ctrl.
 | Shift+`B` | Change the window background (around the picture) |
 | `R` | Reload the file |
 | `X` | Turn effects (blur, shadow) on or off, for SVGs that have them |
+| `I` | Color picker on or off; click the picture to copy a color |
 | `E` | Open in the default editor (Windows) |
 | Shift+`E` | Choose the editor (Windows) |
 | F11 | Full screen on or off |
@@ -81,7 +87,7 @@ cargo test
 
 ## Scope
 
-PeregrineView is a viewer only. It doesn't edit SVGs, run scripts or play animations. Keeping it small is what keeps it fast. [CONTRIBUTING.md](CONTRIBUTING.md) has the speed targets and how to help.
+PeregrineView is a viewer only. It doesn't edit SVGs, run scripts or play animations. Keeping it small is what keeps it fast. [CONTRIBUTING.md](CONTRIBUTING.md) has the speed targets and how to help, and [docs/ROADMAP.md](docs/ROADMAP.md) what is planned for later.
 
 ## Contact
 
