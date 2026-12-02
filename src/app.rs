@@ -54,6 +54,8 @@ const MIN_VISIBLE: f64 = 64.0;
 /// Two clicks closer than this in time and distance make a double-click.
 const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
+/// How long the cursor rests on a button before its tooltip shows.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
 struct Gfx {
     window: Rc<Window>,
@@ -108,6 +110,10 @@ pub struct App {
     pressed: Option<Button>,
     /// True while a file is dragged over the window.
     file_hovering: bool,
+    /// When the hovered button's tooltip shows, if the cursor stays on it.
+    tooltip_at: Option<Instant>,
+    /// The button whose tooltip shows.
+    tooltip: Option<Button>,
     cursor_icon: CursorIcon,
     /// True from opening a file until its load finishes.
     loading: bool,
@@ -214,6 +220,8 @@ impl App {
             hovered: None,
             pressed: None,
             file_hovering: false,
+            tooltip_at: None,
+            tooltip: None,
             cursor_icon: CursorIcon::Default,
             loading: false,
             dialog_open: false,
@@ -756,6 +764,7 @@ impl App {
             hovered: self.hovered,
             pressed: self.pressed,
             file_hovering: self.file_hovering,
+            tooltip: self.tooltip.filter(|&b| self.hovered == Some(b) && !self.menu_open),
         }
     }
 
@@ -796,6 +805,8 @@ impl App {
         };
         if hovered != self.hovered {
             self.hovered = hovered;
+            self.tooltip = None;
+            self.tooltip_at = hovered.map(|_| Instant::now() + TOOLTIP_DELAY);
             self.request_redraw();
         }
         if let Some(Hit::MenuItem(row)) = hit
@@ -1286,9 +1297,20 @@ impl App {
         }
     }
 
+    /// Hides the tooltip until the cursor moves onto another button.
+    fn hide_tooltip(&mut self) {
+        self.tooltip_at = None;
+        if self.tooltip.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
     fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
         // Presses on the UI never reach the picture.
         let pressed = state == ElementState::Pressed;
+        if pressed {
+            self.hide_tooltip();
+        }
         if pressed && matches!(button, MouseButton::Left | MouseButton::Middle) {
             match ui::hit(&self.scene(), self.cursor) {
                 Some(Hit::Button(hit)) if button == MouseButton::Left => {
@@ -1358,6 +1380,7 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
+        self.hide_tooltip();
         // The open menu takes the keys it uses first.
         if self.menu_open {
             match &event.logical_key {
@@ -1842,7 +1865,14 @@ impl ApplicationHandler<AppEvent> for App {
         if self.folder_check_at.is_some_and(|at| now >= at) {
             self.check_folder();
         }
-        let next = [self.settle_at, self.banner.as_ref().map(|b| b.until), self.reload_at, self.folder_check_at]
+        if self.tooltip_at.is_some_and(|at| now >= at) {
+            self.tooltip_at = None;
+            if self.drag_from.is_none() && self.pressed.is_none() {
+                self.tooltip = self.hovered;
+                self.request_redraw();
+            }
+        }
+        let next = [self.settle_at, self.banner.as_ref().map(|b| b.until), self.reload_at, self.folder_check_at, self.tooltip_at]
             .into_iter()
             .flatten()
             .min();
@@ -1870,6 +1900,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::ThemeChanged(theme) => self.set_theme(theme),
             WindowEvent::CursorLeft { .. } => {
                 self.hovered = None;
+                self.hide_tooltip();
                 self.request_redraw();
             }
             WindowEvent::Resized(size) => {

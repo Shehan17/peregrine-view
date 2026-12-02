@@ -51,6 +51,11 @@ const BANNER_RADIUS: f32 = 8.0;
 /// A message longer than this many lines is cut with an ellipsis.
 const BANNER_MAX_LINES: usize = 3;
 const BANNER_FILL: [u8; 4] = [0xB3, 0x26, 0x1E, 0xF2];
+const TOOLTIP_PAD_X: f32 = 8.0;
+const TOOLTIP_PAD_Y: f32 = 5.0;
+const TOOLTIP_RADIUS: f32 = 6.0;
+/// Space between a button and its tooltip.
+const TOOLTIP_GAP: f32 = 6.0;
 const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +371,8 @@ pub struct Scene {
     pub hovered: Option<Button>,
     pub pressed: Option<Button>,
     pub file_hovering: bool,
+    /// The button whose tooltip shows: the hovered one, once the cursor has rested on it.
+    pub tooltip: Option<Button>,
 }
 
 /// The "Open in <app>" button under the info bar.
@@ -545,6 +552,71 @@ fn is_enabled(scene: &Scene, button: Button) -> bool {
     }
 }
 
+/// The tooltip of `button`: what it does and its key.
+pub fn tooltip_text(button: Button, scene: &Scene) -> String {
+    let primary = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+    match button {
+        Button::Open => format!("Open a file ({primary}+O)"),
+        Button::Edit => match &scene.edit {
+            Some(edit) => format!("{} (E)", edit.label),
+            None => "Open in another app (E)".into(),
+        },
+        Button::EditMenu => "Choose the app (Shift+E)".into(),
+        Button::Previous | Button::SidePrevious => "Previous SVG in the folder (Page Up)".into(),
+        Button::Next | Button::SideNext => "Next SVG in the folder (Page Down)".into(),
+        Button::ZoomOut => "Zoom out (-)".into(),
+        Button::Zoom => "Switch between 100% and fit (1)".into(),
+        Button::ZoomIn => "Zoom in (+)".into(),
+        Button::Fit => "Fit to window (F)".into(),
+        Button::Background => "Change the background (B)".into(),
+        Button::Canvas => "Change the window background (Shift+B)".into(),
+        Button::Effects if scene.effects == Some(true) => "Turn effects off (X)".into(),
+        Button::Effects => "Turn effects on: blur, shadow (X)".into(),
+        Button::Delete => format!("Move to the {bin} (Delete)"),
+    }
+}
+
+/// Where `button` is, when it is on screen.
+fn button_rect(scene: &Scene, button: Button, scale: f32) -> Option<Rect> {
+    scene.info.as_ref()?;
+    match button {
+        Button::Edit | Button::EditMenu => {
+            let layout = edit_layout(scene.window, scale, scene.edit.as_ref()?);
+            Some(if button == Button::Edit { layout.main } else { layout.arrow })
+        }
+        Button::SidePrevious | Button::SideNext => {
+            side_layout(scene.window, scale).into_iter().find(|(b, _)| *b == button).map(|(_, rect)| rect)
+        }
+        _ => toolbar_layout(scene.window, scale, scene.effects.is_some())
+            .buttons
+            .into_iter()
+            .find(|(b, _)| *b == button)
+            .map(|(_, rect)| rect),
+    }
+}
+
+/// Where a tooltip of `size` for the button at `rect` goes: above toolbar
+/// buttons, under the "Open in" button, beside the side buttons, and always
+/// inside the window.
+fn tooltip_origin(button: Button, rect: Rect, size: (u32, u32), window: (u32, u32), scale: f32) -> (i64, i64) {
+    let (w, h) = (i64::from(size.0), i64::from(size.1));
+    let gap = (TOOLTIP_GAP * scale).round() as i64;
+    let (x, y) = (i64::from(rect.x), i64::from(rect.y));
+    let (rect_w, rect_h) = (i64::from(rect.w), i64::from(rect.h));
+    let middle_y = y + (rect_h - h) / 2;
+    let (x, y) = match button {
+        Button::SidePrevious => (x + rect_w + gap, middle_y),
+        Button::SideNext => (x - gap - w, middle_y),
+        Button::Edit | Button::EditMenu => (x + (rect_w - w) / 2, y + rect_h + gap),
+        _ => (x + (rect_w - w) / 2, y - gap - h),
+    };
+    let edge = (EDGE * scale).round() as i64;
+    let max_x = (i64::from(window.0) - edge - w).max(edge);
+    let max_y = (i64::from(window.1) - h).max(0);
+    (x.clamp(edge, max_x), y.clamp(0, max_y))
+}
+
 fn scale_or_one(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
@@ -634,6 +706,14 @@ struct MenuKey {
 }
 
 #[derive(PartialEq)]
+struct TooltipKey {
+    scale: f32,
+    theme: Theme,
+    max_width: i32,
+    label: String,
+}
+
+#[derive(PartialEq)]
 struct InfoKey {
     scale: f32,
     theme: Theme,
@@ -668,6 +748,7 @@ pub struct Ui {
     menu: Cached<MenuKey>,
     empty: Cached<EmptyKey>,
     sides: [Cached<SideKey>; 2],
+    tooltip: Cached<TooltipKey>,
 }
 
 impl Ui {
@@ -745,6 +826,20 @@ impl Ui {
                     if let Some(pixmap) = pixmap {
                         composite(dst, scene.window, pixmap, layout.panel.x.into(), layout.panel.y.into());
                     }
+                }
+            }
+
+            // The tooltip goes on top of the rest.
+            if let Some(button) = scene.tooltip
+                && let Some(rect) = button_rect(scene, button, scale)
+            {
+                let label = tooltip_text(button, scene);
+                let max_width = info_max_width(scene.window.0, scale);
+                let key = TooltipKey { scale, theme: scene.theme, max_width, label: label.clone() };
+                let pixmap = self.tooltip.get(key, || draw_tooltip(text, palette, &label, max_width, scale));
+                if let Some(pixmap) = pixmap {
+                    let (x, y) = tooltip_origin(button, rect, (pixmap.width(), pixmap.height()), scene.window, scale);
+                    composite(dst, scene.window, pixmap, x, y);
                 }
             }
         } else if scene.show_empty {
@@ -882,6 +977,29 @@ fn draw_info(
     let baseline = (pad_y + ascent).round();
     text.draw(&mut pixmap, &name, size, pad_x.round(), baseline, palette.text);
     text.draw(&mut pixmap, details, size, (pad_x + name_w + gap).round(), baseline, palette.muted);
+    Some(pixmap)
+}
+
+/// A small panel with one line of text, shortened to fit `max_width` window pixels.
+fn draw_tooltip(text: &TextRenderer, palette: &Palette, label: &str, max_width: i32, scale: f32) -> Option<Pixmap> {
+    let size = UI_FONT_SIZE * scale;
+    let (pad_x, pad_y) = (TOOLTIP_PAD_X * scale, TOOLTIP_PAD_Y * scale);
+    let (ascent, line_height) = text.line_metrics(size);
+    let label = fit_text_end(text, label, size, (max_width as f32 - 2.0 * pad_x).max(1.0));
+    let width = (text.measure(&label, size) + 2.0 * pad_x).ceil().max(1.0);
+    let height = (line_height + 2.0 * pad_y).ceil();
+    let mut pixmap = Pixmap::new(width as u32, height as u32)?;
+    let radius = TOOLTIP_RADIUS * scale;
+    // Opaque, so the picture under it can't make the text hard to read.
+    let [r, g, b, _] = palette.panel;
+    if let Some(path) = rounded_rect(0.0, 0.0, width, height, radius) {
+        pixmap.fill_path(&path, &paint([r, g, b, 0xFF]), FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(path) = rounded_rect(0.5, 0.5, width - 1.0, height - 1.0, radius - 0.5) {
+        let stroke = Stroke { width: 1.0, ..Stroke::default() };
+        pixmap.stroke_path(&path, &paint(palette.border), &stroke, Transform::identity(), None);
+    }
+    text.draw(&mut pixmap, &label, size, pad_x.round(), (pad_y + ascent).round(), palette.text);
     Some(pixmap)
 }
 
@@ -1382,6 +1500,7 @@ mod tests {
             hovered: None,
             pressed: None,
             file_hovering: false,
+            tooltip: None,
         }
     }
 
@@ -1705,5 +1824,40 @@ mod tests {
         assert!(short.starts_with("Inkscape") && short.ends_with('…'), "{short}");
         assert!(text.measure(&short, 13.0) <= 100.0);
         assert_eq!(fit_text_end(&text, name, 13.0, 1.0), "…");
+    }
+
+    #[test]
+    fn every_button_has_a_tooltip_on_screen() {
+        use Button::*;
+        let mut s = Scene { nav_enabled: true, effects: Some(false), edit: Some(edit()), ..scene(Some(info()), 1.5) };
+        let all = [Open, Edit, EditMenu, Previous, Next, ZoomOut, Zoom, ZoomIn, Fit, Background, Canvas, Effects, Delete, SidePrevious, SideNext];
+        for button in all {
+            assert!(!tooltip_text(button, &s).is_empty(), "{button:?}");
+            let rect = button_rect(&s, button, 1.5).unwrap_or_else(|| panic!("{button:?} has no place"));
+            let size = (120, 30);
+            let (x, y) = tooltip_origin(button, rect, size, s.window, 1.5);
+            assert!(x >= 0 && y >= 0 && x + 120 <= 1000 && y + 30 <= 700, "{button:?} at {x}, {y}");
+            // It never covers its own button.
+            let tip = Rect { x: x as i32, y: y as i32, w: 120, h: 30 };
+            assert!(!tip.contains(center(rect)), "{button:?}");
+        }
+        assert!(tooltip_text(Edit, &s).starts_with("Open in Inkscape"));
+        let effects_off = tooltip_text(Effects, &s);
+        s.effects = Some(true);
+        assert_ne!(tooltip_text(Effects, &s), effects_off);
+        // The toolbar's tooltips go above it.
+        let rect = button_rect(&s, Fit, 1.5).unwrap();
+        assert!(tooltip_origin(Fit, rect, (120, 30), s.window, 1.5).1 + 30 <= i64::from(rect.y));
+    }
+
+    #[test]
+    fn tooltip_draws_over_the_picture() {
+        let text = TextRenderer::new().unwrap();
+        let s = Scene { tooltip: Some(Button::Fit), ..scene(Some(info()), 1.0) };
+        let mut with = vec![0; 1000 * 700];
+        Ui::default().draw(&text, &s, &mut with);
+        let mut without = vec![0; 1000 * 700];
+        Ui::default().draw(&text, &Scene { tooltip: None, ..s }, &mut without);
+        assert_ne!(with, without);
     }
 }
