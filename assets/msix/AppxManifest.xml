@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Microsoft Store package. make-msix.ps1 fills in the version and packs it.
+  Name, Publisher and PublisherDisplayName must be exactly the values on the
+  app's Product identity page in Partner Center, or the Store refuses the upload.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="ShehanRashmika.PeregrineView"
+    Publisher="CN=66EAF9BF-401F-42A1-BFE4-5617FCC2B344"
+    Version="$VERSION$"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>PeregrineView</DisplayName>
+    <PublisherDisplayName>Shehan Rashmika</PublisherDisplayName>
+    <Logo>Images\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="PeregrineView" Executable="PeregrineView.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="PeregrineView"
+        Description="A fast, lightweight SVG viewer"
+        BackgroundColor="transparent"
+        Square150x150Logo="Images\Square150x150Logo.png"
+        Square44x44Logo="Images\Square44x44Logo.png" />
+      <Extensions>
+        <!-- What the installer writes to the registry for cargo-packager's
+             file-associations in Cargo.toml. -->
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="svg">
+            <uap:DisplayName>SVG image</uap:DisplayName>
+            <uap:Logo>Images\FileLogo.png</uap:Logo>
+            <uap:SupportedFileTypes>
+              <uap:FileType ContentType="image/svg+xml">.svg</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="svgz">
+            <uap:DisplayName>Compressed SVG image</uap:DisplayName>
+            <uap:Logo>Images\FileLogo.png</uap:Logo>
+            <uap:SupportedFileTypes>
+              <uap:FileType ContentType="image/svg+xml-compressed">.svgz</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- A desktop app that opens files the user picks anywhere on disk. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

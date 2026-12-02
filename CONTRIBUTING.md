@@ -44,4 +44,4 @@ cargo clippy --all-targets        # must have no warnings
 
 Keep each pull request to one change. GitHub runs the tests on Windows, macOS and Linux.
 
-By contributing, you agree to release your work into the public domain under the [Unlicense](LICENSE).
+By contributing, you agree to release your work into the public domain under the [Unlicense](LICENSE). The PeregrineView name and icons stay outside it (see the License section of the README).

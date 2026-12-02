@@ -1,5 +1,6 @@
 # Builds the Windows icons in assets/icons: icon.ico for the app from AppIcon.png,
-# and file.ico for the files it opens from FileIcon.png. Run it again after
+# and file.ico for the files it opens from FileIcon.png, plus the PNGs of the
+# Microsoft Store package in assets/msix/Images. Run it again after
 # changing either picture: powershell -File assets/icons/make-ico.ps1
 # Small sizes are plain bitmaps, which every tool reads; 256 px is a PNG.
 Add-Type -AssemblyName System.Drawing
@@ -60,3 +61,35 @@ function Make-Ico($png, $ico) {
 
 Make-Ico "AppIcon.png" "icon.ico"
 Make-Ico "FileIcon.png" "file.ico"
+
+# The pictures of the Microsoft Store package, in assets/msix/Images. The
+# targetsize ones are what the taskbar, Start and Explorer pick from; the
+# altform-unplated ones show the icon without a colored tile behind it.
+function Make-Png($png, $size, $name) {
+    $source = [System.Drawing.Image]::FromFile("$PSScriptRoot\$png")
+    $bmp = New-Object System.Drawing.Bitmap $size, $size, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $g.DrawImage($source, 0, 0, $size, $size)
+    $g.Dispose()
+    $bmp.Save("$PSScriptRoot\..\msix\Images\$name", [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+    $source.Dispose()
+}
+
+New-Item -ItemType Directory -Force "$PSScriptRoot\..\msix\Images" | Out-Null
+Make-Png "AppIcon.png" 50 "StoreLogo.png"
+Make-Png "AppIcon.png" 100 "StoreLogo.scale-200.png"
+Make-Png "AppIcon.png" 150 "Square150x150Logo.png"
+Make-Png "AppIcon.png" 300 "Square150x150Logo.scale-200.png"
+Make-Png "AppIcon.png" 44 "Square44x44Logo.png"
+Make-Png "AppIcon.png" 88 "Square44x44Logo.scale-200.png"
+foreach ($size in 16, 24, 32, 48, 256) {
+    Make-Png "AppIcon.png" $size "Square44x44Logo.targetsize-$($size)_altform-unplated.png"
+    Make-Png "FileIcon.png" $size "FileLogo.targetsize-$size.png"
+}
+Make-Png "FileIcon.png" 44 "FileLogo.png"
+"msix\Images: done"

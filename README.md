@@ -98,3 +98,5 @@ Questions or ideas? Email [shehanrashmika1217@gmail.com](mailto:shehanrashmika12
 PeregrineView is free and unencumbered software released into the public domain under the [Unlicense](LICENSE). Anyone can copy, change, sell or use it for any purpose, commercial or not, with no permission needed and no credit required.
 
 The UI font, Noto Sans (`assets/fonts`), keeps its own [SIL Open Font License](assets/fonts/OFL.txt).
+
+The name "PeregrineView" and the app and file icons (`assets/icons` and `assets/msix/Images`) are not covered by the Unlicense. You may use them to talk about or link to PeregrineView, but not as the name or icon of another app, including a copy or changed version of this one. If you publish your own version, give it a different name and icon.
